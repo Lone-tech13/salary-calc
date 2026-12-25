@@ -1,0 +1,216 @@
+use crate::models::AppState;
+#[cfg(not(target_arch = "wasm32"))]
+use std::path::{Path, PathBuf};
+
+#[cfg(target_arch = "wasm32")]
+const KEY: &str = "salary_calc_state_v4";
+
+#[cfg(target_arch = "wasm32")]
+pub fn load() -> AppState {
+    let mut state = web_sys::window()
+        .and_then(|w| w.local_storage().ok().flatten())
+        .and_then(|s| s.get_item(KEY).ok().flatten())
+        .and_then(|j| serde_json::from_str(&j).ok())
+        .unwrap_or_default();
+    crate::calc::migrate_state(&mut state);
+    state
+}
+#[cfg(target_arch = "wasm32")]
+pub fn save(state: &AppState) {
+    if let (Some(win), Ok(json)) = (web_sys::window(), serde_json::to_string(state)) {
+        if let Ok(Some(s)) = win.local_storage() {
+            let _ = s.set_item(KEY, &json);
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn state_path_in(base: &Path) -> PathBuf {
+    base.join("salary_calc").join("state.json")
+}
+
+#[cfg(all(not(target_arch = "wasm32"), not(target_os = "android")))]
+fn path() -> Option<PathBuf> {
+    let dir = dirs::data_local_dir().unwrap_or_else(|| PathBuf::from("."));
+    Some(state_path_in(&dir))
+}
+
+#[cfg(target_os = "android")]
+fn android_files_dir() -> Option<PathBuf> {
+    use jni::objects::{JObject, JString};
+    use std::mem::ManuallyDrop;
+
+    let ctx = ndk_context::android_context();
+    let vm = unsafe { jni::JavaVM::from_raw(ctx.vm().cast()) }.ok()?;
+    let mut env = vm.attach_current_thread().ok()?;
+    // The context is owned by the Android runtime. Do not delete this reference
+    // when the wrapper is dropped.
+    let context = ManuallyDrop::new(unsafe { JObject::from_raw(ctx.context().cast()) });
+
+    let files_dir = env
+        .call_method(&*context, "getFilesDir", "()Ljava/io/File;", &[])
+        .ok()?
+        .l()
+        .ok()?;
+    let path_obj = env
+        .call_method(&files_dir, "getAbsolutePath", "()Ljava/lang/String;", &[])
+        .ok()?
+        .l()
+        .ok()?;
+    let path_string = JString::from(path_obj);
+    let path: String = env.get_string(&path_string).ok()?.into();
+
+    let _ = env.delete_local_ref(path_string);
+    let _ = env.delete_local_ref(files_dir);
+
+    if path.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(path))
+    }
+}
+
+#[cfg(target_os = "android")]
+fn path() -> Option<PathBuf> {
+    use std::sync::OnceLock;
+    static FILES_DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
+    FILES_DIR
+        .get_or_init(android_files_dir)
+        .as_ref()
+        .map(|dir| state_path_in(dir))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn load_from(path: &Path) -> AppState {
+    let mut state = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    crate::calc::migrate_state(&mut state);
+    state
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn save_to(path: &Path, state: &AppState) -> std::io::Result<()> {
+    let json = serde_json::to_string(state)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(path, json)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn load() -> AppState {
+    path().map(|p| load_from(&p)).unwrap_or_default()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn save(state: &AppState) {
+    if let Some(path) = path() {
+        let _ = save_to(&path, state);
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn test_path(name: &str) -> PathBuf {
+        let base = std::env::temp_dir().join(format!(
+            "salary-calc-storage-{}-{}",
+            std::process::id(),
+            name
+        ));
+        let _ = fs::remove_dir_all(&base);
+        state_path_in(&base)
+    }
+
+    #[test]
+    fn file_store_roundtrip_preserves_state() {
+        let path = test_path("roundtrip");
+        let mut state = AppState::default();
+        state.tax.ndfl_rate = 0.15;
+        state.schedule.hours[0] = 7.5;
+        state.current_year = 2031;
+        let mut md = crate::models::MonthData::new_default();
+        md.base_salary = "1200".into();
+        md.gross_salary = "1600".into();
+        md.net_hourly_target = Some(12.34);
+        md.days.insert(3, crate::models::DayEntry { work_hours: Some(6.5), overtime_hours: 1.5 });
+        md.payments.push(crate::models::Payment {
+            id: "1".into(),
+            name: "Bonus".into(),
+            amount: "150".into(),
+            frequency: crate::models::PaymentFrequency::Weekdays,
+            custom_days: std::collections::BTreeSet::from([2, 9]),
+            enabled: true,
+            taxed: true,
+            tax_ndfl: true,
+            tax_fszn: false,
+            tax_union: true,
+        });
+        state.months.insert("2031-05".into(), md);
+
+        save_to(&path, &state).unwrap();
+
+        assert_eq!(load_from(&path), state);
+        let _ = fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
+    }
+
+    #[test]
+    fn legacy_json_without_new_fields_loads_and_migrates_overtime() {
+        let mut state = AppState::default();
+        let mut md = crate::models::MonthData::new_default();
+        md.base_salary = "880".into();
+        md.gross = "1500".into();
+        md.overtime_hours = "13".into();
+        state.months.insert("2027-01".into(), md);
+
+        // Simulate the old saved format: no `days`, `payments` or manual `gross_salary`.
+        // The hourly target did not exist either and must load as `None`.
+        let mut value = serde_json::to_value(&state).unwrap();
+        let month = value.get_mut("months").and_then(|m| m.as_object_mut())
+            .and_then(|m| m.get_mut("2027-01")).and_then(|m| m.as_object_mut())
+            .unwrap();
+        month.remove("days");
+        month.remove("payments");
+        month.remove("gross_salary");
+        month.remove("net_hourly_target");
+        let path = test_path("legacy");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, serde_json::to_string(&value).unwrap()).unwrap();
+
+        let loaded = load_from(&path);
+        let md = loaded.months.get("2027-01").unwrap();
+        assert_eq!(md.base_salary, "880");
+        // Legacy manual gross is preserved in data, but no longer used by the calculation.
+        assert_eq!(md.gross, "1500");
+        assert!(md.gross_salary.is_empty());
+        assert_eq!(md.net_hourly_target, None);
+        assert!(md.overtime_hours.is_empty());
+        assert!(md.days.values().all(|d| d.work_hours.is_none()));
+        let schedule = loaded.schedule;
+        let days = crate::calc::month_days(md, crate::models::Month::January, 2027, &schedule);
+        let total: f64 = days.iter().map(|d| d.overtime_hours).sum();
+        assert!((total - 13.0).abs() < 0.001);
+        let stats = crate::calc::compute_for(md, crate::models::Month::January, 2027, &schedule, &loaded.tax);
+        assert_eq!(stats.gross, 0.0);
+        assert_eq!(stats.net, 0.0);
+        assert_eq!(stats.net_hourly_rate, 0.0);
+        let _ = fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
+    }
+
+    #[test]
+    fn missing_or_corrupt_file_loads_defaults() {
+        let path = test_path("corrupt");
+        assert_eq!(load_from(&path), AppState::default());
+
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, b"not valid json").unwrap();
+
+        assert_eq!(load_from(&path), AppState::default());
+        let _ = fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
+    }
+}

@@ -1,0 +1,1864 @@
+use dioxus::prelude::*;
+use dioxus::events::Key;
+use models::*;
+use settings::{apply_section, SettingsDraft, SettingsSection, TaxPreset};
+use std::collections::{BTreeMap, BTreeSet};
+
+mod brand;
+mod calc;
+mod holidays;
+mod models;
+mod settings;
+mod storage;
+
+use calc::{fmt_byr, fmt_hours, parse_money, parse_signed_money};
+use brand::BrandButtonArtwork;
+
+const DAY_NAMES: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+const APP_NAME: &str = "Salary/collector";
+const BRAND_LEFT: &str = "SALARY";
+const BRAND_RIGHT: &str = "COLLECTOR";
+
+const SETTINGS_ITEMS: [(SettingsSection, &str, &str); 6] = [
+    (
+        SettingsSection::Ndfl,
+        "Income tax (NDFL)",
+        "Rate and progressive scale",
+    ),
+    (
+        SettingsSection::Deduction,
+        "Standard deduction",
+        "Base value and deduction eligibility",
+    ),
+    (
+        SettingsSection::Children,
+        "Children",
+        "Number of children and deduction per child",
+    ),
+    (
+        SettingsSection::Funds,
+        "FSZN & trade union",
+        "Mandatory withholdings",
+    ),
+    (
+        SettingsSection::Schedule,
+        "Weekly schedule",
+        "Working hours for each day of the week",
+    ),
+    (
+        SettingsSection::Presets,
+        "Quick presets",
+        "Ready-made tax presets",
+    ),
+];
+
+fn main() {
+    dioxus::launch(App);
+}
+
+fn sanitize(s: String) -> String {
+    s.chars()
+        .filter(|c| c.is_ascii_digit() || *c == '.' || *c == ',' || *c == ' ')
+        .collect()
+}
+
+/// Estimated width of a RATE label in em, deliberately slightly generous for
+/// wide digits. CSS divides the real container width by this value, so long
+/// custom numbers scale with the available width instead of clipping.
+fn rate_width_em(text: &str) -> f64 {
+    text.chars().map(|c| match c {
+        '.' | ',' => 0.30,
+        '×' => 0.58,
+        '1' => 0.52,
+        '0'..='9' => 0.58,
+        _ => 0.60,
+    }).sum()
+}
+
+/// Amount input sanitizer: digits, separators, spaces and a single leading minus sign.
+fn sanitize_signed(s: String) -> String {
+    let mut out = String::new();
+    let mut seen_sign = false;
+    for c in s.chars() {
+        if c == '-' || c == '−' {
+            if !seen_sign && out.trim().is_empty() {
+                out.clear();
+                out.push('-');
+                seen_sign = true;
+            }
+        } else if c.is_ascii_digit() || c == '.' || c == ',' || c == ' ' {
+            out.push(c);
+        }
+    }
+    out
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ActiveWindow {
+    None,
+    Period,
+    History,
+    Settings,
+    Ndfl,
+    Deduction,
+    Children,
+    Funds,
+    Schedule,
+    Presets,
+    Timesheet,
+    OtherPayments,
+}
+
+impl ActiveWindow {
+    fn is_settings(self) -> bool {
+        matches!(
+            self,
+            ActiveWindow::Settings
+                | ActiveWindow::Ndfl
+                | ActiveWindow::Deduction
+                | ActiveWindow::Children
+                | ActiveWindow::Funds
+                | ActiveWindow::Schedule
+                | ActiveWindow::Presets
+        )
+    }
+
+    fn from_section(section: SettingsSection) -> Self {
+        match section {
+            SettingsSection::Ndfl => ActiveWindow::Ndfl,
+            SettingsSection::Deduction => ActiveWindow::Deduction,
+            SettingsSection::Children => ActiveWindow::Children,
+            SettingsSection::Funds => ActiveWindow::Funds,
+            SettingsSection::Schedule => ActiveWindow::Schedule,
+            SettingsSection::Presets => ActiveWindow::Presets,
+        }
+    }
+}
+
+/// Draft of the payment editor. Kept in a signal so Cancel/Close discards edits.
+#[derive(Clone, PartialEq)]
+struct PaymentDraft {
+    id: Option<String>,
+    name: String,
+    amount: String,
+    frequency: PaymentFrequency,
+    custom_days: BTreeSet<u8>,
+    taxed: bool,
+    tax_ndfl: bool,
+    tax_fszn: bool,
+    tax_union: bool,
+}
+
+impl PaymentDraft {
+    fn new(tax: &TaxSettings) -> Self {
+        Self {
+            id: None,
+            name: String::new(),
+            amount: String::new(),
+            frequency: PaymentFrequency::Monthly,
+            custom_days: BTreeSet::new(),
+            taxed: false,
+            tax_ndfl: tax.ndfl_enabled,
+            tax_fszn: tax.fszn_enabled,
+            tax_union: tax.union_enabled,
+        }
+    }
+
+    fn from_payment(p: &Payment) -> Self {
+        Self {
+            id: Some(p.id.clone()),
+            name: p.name.clone(),
+            amount: p.amount.clone(),
+            frequency: p.frequency,
+            custom_days: p.custom_days.clone(),
+            taxed: p.taxed,
+            tax_ndfl: p.tax_ndfl,
+            tax_fszn: p.tax_fszn,
+            tax_union: p.tax_union,
+        }
+    }
+
+    fn amount_or_zero(&self) -> String {
+        if self.amount.trim().is_empty() || self.amount.trim() == "-" {
+            "0".to_string()
+        } else {
+            self.amount.clone()
+        }
+    }
+}
+
+/// Draft of the per-day timesheet editor.
+#[derive(Clone, PartialEq)]
+struct DayDraft {
+    day: u8,
+    work: String,
+    overtime: String,
+}
+
+fn toggle_simple(mut active: Signal<ActiveWindow>, target: ActiveWindow) {
+    if active() == target {
+        active.set(ActiveWindow::None);
+    } else {
+        active.set(target);
+    }
+}
+
+fn toggle_settings(mut active: Signal<ActiveWindow>) {
+    if active().is_settings() {
+        active.set(ActiveWindow::None);
+    } else {
+        active.set(ActiveWindow::Settings);
+    }
+}
+
+fn reset_month_ui(
+    mut overtime_draft: Signal<Option<String>>,
+    mut overtime_baseline: Signal<Option<BTreeMap<u8, DayEntry>>>,
+    mut day_editor: Signal<Option<DayDraft>>,
+    mut edit_rate: Signal<bool>,
+    mut edit_hourly: Signal<bool>,
+    mut hourly_draft: Signal<String>,
+    mut hourly_baseline: Signal<Option<f64>>,
+) {
+    overtime_draft.set(None);
+    overtime_baseline.set(None);
+    day_editor.set(None);
+    edit_rate.set(false);
+    edit_hourly.set(false);
+    hourly_draft.set(String::new());
+    hourly_baseline.set(None);
+}
+
+fn restore_hourly_target(state: &mut AppState, value: Option<f64>) {
+    let key = state.current_key();
+    if let Some(month) = state.months.get_mut(&key) {
+        month.net_hourly_target = value;
+    } else if let Some(rate) = value {
+        state.current_mut().net_hourly_target = Some(rate);
+    }
+}
+
+fn finish_hourly_edit(
+    mut edit_hourly: Signal<bool>,
+    mut hourly_draft: Signal<String>,
+    mut hourly_baseline: Signal<Option<f64>>,
+    mut state: Signal<AppState>,
+) {
+    if let Some(rate) = calc::parse_hourly_target(&hourly_draft()) {
+        state.write().current_mut().net_hourly_target = Some(rate);
+    } else {
+        let original = hourly_baseline();
+        restore_hourly_target(&mut state.write(), original);
+    }
+    edit_hourly.set(false);
+    hourly_draft.set(String::new());
+    hourly_baseline.set(None);
+}
+
+fn cancel_hourly_edit(
+    mut edit_hourly: Signal<bool>,
+    mut hourly_draft: Signal<String>,
+    mut hourly_baseline: Signal<Option<f64>>,
+    mut state: Signal<AppState>,
+) {
+    let original = hourly_baseline();
+    restore_hourly_target(&mut state.write(), original);
+    edit_hourly.set(false);
+    hourly_draft.set(String::new());
+    hourly_baseline.set(None);
+}
+
+fn reset_to_manual_gross(
+    mut edit_hourly: Signal<bool>,
+    mut hourly_draft: Signal<String>,
+    mut hourly_baseline: Signal<Option<f64>>,
+    mut state: Signal<AppState>,
+) {
+    restore_hourly_target(&mut state.write(), None);
+    edit_hourly.set(false);
+    hourly_draft.set(String::new());
+    hourly_baseline.set(None);
+}
+
+#[component]
+fn App() -> Element {
+    let mut state = use_signal(storage::load);
+    use_effect(move || storage::save(&state()));
+
+    let mut active = use_signal(|| ActiveWindow::None);
+    let mut draft = use_signal(|| SettingsDraft::from_state(&AppState::default()));
+    let mut preset_choice = use_signal(|| None::<TaxPreset>);
+    let mut edit_rate = use_signal(|| false);
+    let mut rate_draft = use_signal(String::new);
+    let mut edit_hourly = use_signal(|| false);
+    let mut hourly_draft = use_signal(String::new);
+    let mut hourly_baseline = use_signal(|| None::<f64>);
+    let mut overtime_draft = use_signal(|| None::<String>);
+    // Snapshot of the month timesheet taken when OVERTIME HOURS receives focus.
+    // Every keystroke re-applies the manual value to this snapshot, so intermediate
+    // states ("2" while typing "25", or clearing the field) never accumulate.
+    let mut overtime_baseline = use_signal(|| None::<BTreeMap<u8, DayEntry>>);
+    let mut payment_editor = use_signal(|| None::<PaymentDraft>);
+    let mut payment_delete = use_signal(|| None::<Payment>);
+    let mut day_editor = use_signal(|| None::<DayDraft>);
+
+    let s = state();
+    let current = s
+        .current_ref()
+        .cloned()
+        .unwrap_or_else(MonthData::new_default);
+    let stats = calc::compute(&s);
+    let rate = current.overtime_preset.value(current.overtime_custom);
+    let rate_label = format!("{rate}×");
+    // Presets use the responsive CSS clamp directly. Custom labels receive
+    // the reciprocal of their estimated width in em, and the stylesheet
+    // multiplies it by the real RATE content width (cqw), capped at 14.625px
+    // (75% of the earlier 19.5px coefficient font).
+    let rate_is_preset = matches!(current.overtime_preset, OvertimeRatePreset::X1 | OvertimeRatePreset::X15 | OvertimeRatePreset::X2);
+    let rate_value_class = if rate_is_preset { "overtime-rate-value" } else { "overtime-rate-value custom" };
+    let rate_value_style = if rate_is_preset {
+        String::new()
+    } else {
+        format!("--rate-inv: {:.5};", rate_width_em(&rate_label).recip())
+    };
+    let rate_draft_text = rate_draft();
+    let rate_edit_style = if rate_draft_text.is_empty() {
+        String::new()
+    } else {
+        format!("--rate-inv: {:.5};", rate_width_em(&rate_draft_text).recip())
+    };
+    let open = active();
+    let d = draft();
+    let overtime_value = overtime_draft().unwrap_or_else(|| fmt_hours(stats.overtime_hours));
+    let payments = current.payments.clone();
+    let month_number = Month::ALL.iter().position(|month| *month == s.current_month).map(|index| index + 1).unwrap_or(1);
+    let month_code = format!("{month_number:02}");
+    let net_column_class = if stats.net < 0.0 { "earn-col net negative" } else { "earn-col net" };
+    let net_value_class = if stats.net < 0.0 { "value amount-neg" } else { "value amount-pos" };
+    let gross_chars = current.gross_salary.chars().count().max(1);
+    let gross_input_style = format!("width: calc({gross_chars}ch + 3px);");
+    let hourly_target = current.net_hourly_target;
+    let hourly_target_active = hourly_target.is_some();
+    let hourly_target_failed = hourly_target_active && !stats.gross_derived;
+    let hourly_editing = edit_hourly();
+    let hourly_draft_text = hourly_draft();
+    let hourly_display = if hourly_target_failed {
+        hourly_target.unwrap_or(0.0)
+    } else {
+        stats.net_hourly_rate
+    };
+    let hourly_edit_start = hourly_target.unwrap_or(stats.net_hourly_rate);
+    let gross_calculated_display = if stats.gross_derived {
+        fmt_byr(stats.gross)
+    } else {
+        "—".to_string()
+    };
+    let payments_tax_percent = if stats.payments_tax > 0.0 && stats.payments_taxable_gross > 0.0 {
+        Some(calc::fmt_percent(stats.payments_tax / stats.payments_taxable_gross))
+    } else {
+        None
+    };
+
+    rsx! {
+        document::Title { "{APP_NAME}" }
+        document::Link { rel: "stylesheet", href: asset!("/assets/main.css") }
+        document::Link { rel: "stylesheet", href: asset!("/assets/automata-fonts.css") }
+        document::Link { rel: "stylesheet", href: asset!("/assets/automata.css") }
+        document::Link { rel: "manifest", href: asset!("/assets/manifest.json") }
+        document::Meta { name: "theme-color", content: "#000000" }
+
+        div { class: "app",
+            div { class: "automata-backdrop", aria_hidden: "true",
+                svg {
+                    class: "automata-orbits",
+                    view_box: "0 0 360 780",
+                    preserve_aspect_ratio: "xMidYMid slice",
+                    fill: "none",
+                    g { stroke: "#f1f1f3",
+                        circle { cx: "414", cy: "114", r: "184", stroke_opacity: "0.10", stroke_width: "1" }
+                        circle { cx: "414", cy: "114", r: "252", stroke_opacity: "0.065", stroke_width: "1" }
+                        circle { cx: "414", cy: "114", r: "326", stroke_opacity: "0.05", stroke_width: "1" }
+                        circle { cx: "414", cy: "114", r: "401", stroke_opacity: "0.045", stroke_width: "1" }
+                        circle { cx: "-34", cy: "644", r: "128", stroke_opacity: "0.085", stroke_width: "1" }
+                        circle { cx: "-34", cy: "644", r: "188", stroke_opacity: "0.065", stroke_width: "1" }
+                        circle { cx: "-34", cy: "644", r: "258", stroke_opacity: "0.05", stroke_width: "1" }
+                        path { d: "M-12 212 L372 466", stroke_opacity: "0.065" }
+                        path { d: "M-12 198 L372 452", stroke_opacity: "0.035" }
+                        path { d: "M14 780 L346 334", stroke_opacity: "0.05" }
+                        path { d: "M28 780 L360 334", stroke_opacity: "0.028" }
+                        path { d: "M-20 556 C 102 470, 218 548, 382 396", stroke_opacity: "0.08" }
+                        path { d: "M-20 568 C 102 482, 218 560, 382 408", stroke_opacity: "0.04" }
+                        path { d: "M188 780 C 232 694, 290 677, 360 686", stroke_opacity: "0.085" }
+                        path { d: "M178 780 C 222 704, 286 692, 360 700", stroke_opacity: "0.04" }
+                    }
+                    g { stroke: "#f1f1f3", stroke_opacity: "0.27",
+                        path { d: "M318 24h7M321.5 20.5v7" }
+                        path { d: "M28 370h5M30.5 367.5v5" }
+                        path { d: "M332 742h6M335 739v6" }
+                    }
+                    g { fill: "#ff8a1f", fill_opacity: "0.9",
+                        rect { x: "247", y: "24", width: "3", height: "3" }
+                        rect { x: "24", y: "741", width: "3", height: "3" }
+                    }
+                    g { stroke: "#f1f1f3", stroke_opacity: "0.105",
+                        path { d: "M300 35L358 35M318 40L358 40M332 45L358 45" }
+                    }
+                }
+                div { class: "automata-dots" }
+                div { class: "automata-dots bottom" }
+                div { class: "automata-scanlines" }
+            }
+            div { class: "automata-rails", aria_hidden: "true",
+                i { class: "automata-rail left", span { class: "marker" } }
+                i { class: "automata-rail right", span { class: "hash" } }
+            }
+
+            div { class: "header",
+                button {
+                    r#type: "button",
+                    class: if open == ActiveWindow::History { "icon-btn history-btn active" } else { "icon-btn history-btn" },
+                    aria_label: "Monthly pay history",
+                    title: "Monthly pay history",
+                    aria_expanded: if open == ActiveWindow::History { "true" } else { "false" },
+                    onclick: move |_| toggle_simple(active, ActiveWindow::History),
+                    BrandButtonArtwork { active: open == ActiveWindow::History }
+                }
+                div { class: "brand-block",
+                    div { class: "brand",
+                        span { "{BRAND_LEFT}" }
+                        span { class: "slash", "/" }
+                        span { class: "strong", "{BRAND_RIGHT}" }
+                    }
+                    div { class: "brand-sub",
+                        i { class: "tick" }
+                        span { "PERSONAL LEDGER" }
+                        span { class: "dim", "//" }
+                        span { "MK.01" }
+                    }
+                }
+                button {
+                    r#type: "button",
+                    class: if open.is_settings() { "icon-btn settings active" } else { "icon-btn settings" },
+                    aria_label: "Additional settings",
+                    title: "Additional settings",
+                    aria_expanded: if open.is_settings() { "true" } else { "false" },
+                    onclick: move |_| toggle_settings(active),
+                    span { class: "icon-frame",
+                        svg {
+                            class: "icon",
+                            view_box: "0 0 24 24",
+                            fill: "none",
+                            stroke: "currentColor",
+                            stroke_width: "1.35",
+                            stroke_linejoin: "round",
+                            path { d: "M9.7 3.5h4.6l.65 2.1 1.65.95 2.13-.53 2.3 4-1.67 1.43v1.9l1.67 1.44-2.3 4-2.13-.54-1.65.95-.65 2.1H9.7l-.65-2.1-1.65-.95-2.13.54-2.3-4L4.64 13v-1.9L2.97 9.67l2.3-4 2.13.53 1.65-.95.65-2.1Z" }
+                            circle { cx: "12", cy: "11.9", r: "2.85" }
+                        }
+                    }
+                }
+                i { class: "appbar-rule" }
+            }
+
+            div { class: "workspace",
+                div { class: "input-column",
+                    div { class: "microbar",
+                        span { class: "left",
+                            i { class: "sq accent" }
+                            "COMPENSATION INPUT"
+                        }
+                        button {
+                            r#type: "button",
+                            class: if open == ActiveWindow::Period { "period-trigger active" } else { "period-trigger" },
+                            aria_label: format!("Select period, currently {} {}", s.current_month.name_en_upper(), s.current_year),
+                            aria_expanded: if open == ActiveWindow::Period { "true" } else { "false" },
+                            onclick: move |_| toggle_simple(active, ActiveWindow::Period),
+                            span { "{s.current_month.name_en_upper()} {s.current_year}" }
+                            b { "// {month_code}" }
+                            span { class: "period-caret", "▾" }
+                        }
+                    }
+
+                    div { class: "base",
+                        div { class: "field-label",
+                            i { class: "sq" }
+                            "BASE SALARY"
+                            span { class: "tag", "01 / FIXED" }
+                        }
+                        div { class: "hud",
+                            i { class: "cap" }
+                            span { class: "inner",
+                                input { r#type: "text", inputmode: "decimal", placeholder: "0",
+                                    class: "value",
+                                    aria_label: "Base salary",
+                                    value: "{current.base_salary}",
+                                    oninput: move |e| state.write().current_mut().base_salary = sanitize(e.value()) }
+                                span { class: "unit", "BYN" }
+                            }
+                            i { class: "corner" }
+                        }
+                    }
+
+                    div { class: "earnings-grid",
+                        div { class: "earn-col gross",
+                            div { class: "field-label",
+                                i { class: "sq accent" }
+                                "GROSS AMOUNT"
+                                if hourly_target_active {
+                                    span { class: "tag", "AUTO" }
+                                }
+                            }
+                            div { class: "hud",
+                                i { class: "cap" }
+                                span { class: "inner",
+                                    if hourly_target_active {
+                                        span { class: "value calculated",
+                                            aria_label: "Gross amount, calculated from hourly rate",
+                                            "{gross_calculated_display}"
+                                        }
+                                        i { class: "auto-dot" }
+                                    } else {
+                                        input { r#type: "text", inputmode: "decimal", placeholder: "0",
+                                            class: "value",
+                                            style: "{gross_input_style}",
+                                            aria_label: "Gross amount",
+                                            value: "{current.gross_salary}",
+                                            oninput: move |e| state.write().current_mut().gross_salary = sanitize(e.value()) }
+                                        i { class: "caret" }
+                                    }
+                                }
+                            }
+                        }
+                        div { class: "{net_column_class}",
+                            div { class: "field-label",
+                                i { class: "sq green" }
+                                "NET"
+                            }
+                            div { class: "hud",
+                                i { class: "cap" }
+                                span { class: "inner",
+                                    span { class: "{net_value_class}", "{fmt_byr(stats.net)}" }
+                                }
+                            }
+                        }
+                    }
+
+                    div { class: "overtime-module",
+                        div { class: "ops",
+                            div { class: "ot",
+                                div { class: "field-label",
+                                    i { class: "sq" }
+                                    "OVERTIME HOURS"
+                                }
+                                div { class: "hud",
+                                    i { class: "cap" }
+                                    span { class: "inner",
+                                        input { r#type: "text", inputmode: "decimal", placeholder: "0",
+                                            class: "value",
+                                            aria_label: "Overtime hours",
+                                            value: "{overtime_value}",
+                                            onfocus: move |_| {
+                                                let days = state.read().current_ref()
+                                                    .map(|m| m.days.clone())
+                                                    .unwrap_or_default();
+                                                overtime_baseline.set(Some(days));
+                                            },
+                                            oninput: move |e| {
+                                                let text = e.value();
+                                                overtime_draft.set(Some(text.clone()));
+                                                let target = parse_signed_money(&text).max(0.0);
+                                                let baseline = overtime_baseline();
+                                                let mut st = state.write();
+                                                let schedule = st.schedule;
+                                                let year = st.current_year;
+                                                let month = st.current_month;
+                                                let md = st.current_mut();
+                                                if let Some(base_days) = baseline {
+                                                    md.days = base_days;
+                                                }
+                                                calc::set_manual_overtime(md, month, year, &schedule, target);
+                                            },
+                                            onblur: move |_| {
+                                                overtime_draft.set(None);
+                                                overtime_baseline.set(None);
+                                            },
+                                        }
+                                        span { class: "unit", "h" }
+                                    }
+                                }
+                            }
+                            div { class: "rate",
+                                div { class: "field-label",
+                                    i { class: "sq orange-outline" }
+                                    "RATE"
+                                }
+                                if edit_rate() {
+                                    div { class: "rate-field overtime-rate editing",
+                                        span { class: "inner",
+                                            input { r#type: "text", inputmode: "decimal",
+                                                aria_label: "Overtime rate",
+                                                class: "custom",
+                                                style: "{rate_edit_style}",
+                                                value: "{rate_draft()}", autofocus: true,
+                                                oninput: move |e| {
+                                                    let text = e.value();
+                                                    rate_draft.set(text.clone());
+                                                    let v = parse_money(&text);
+                                                    let mut st = state.write();
+                                                    let md = st.current_mut();
+                                                    md.overtime_custom = v;
+                                                    md.overtime_preset = OvertimeRatePreset::Custom;
+                                                },
+                                                onblur: move |_| edit_rate.set(false), }
+                                        }
+                                    }
+                                } else {
+                                    button { r#type: "button", class: "rate-btn overtime-rate",
+                                        aria_label: "Edit overtime rate",
+                                        onclick: move |_| {
+                                            let custom = state
+                                                .read()
+                                                .current_ref()
+                                                .map(|month| month.overtime_custom)
+                                                .unwrap_or(1.5);
+                                            rate_draft.set(custom.to_string());
+                                            edit_rate.set(true);
+                                        },
+                                        span { class: "inner",
+                                            span { class: "{rate_value_class}", style: "{rate_value_style}", "{rate_label}" }
+                                        }
+                                    }
+                                }
+                            }
+                            button {
+                                r#type: "button",
+                                class: if open == ActiveWindow::OtherPayments { "other-btn other-payments-btn active" } else { "other-btn other-payments-btn" },
+                                aria_label: "Other payments",
+                                onclick: move |_| {
+                                    if open == ActiveWindow::OtherPayments {
+                                        payment_editor.set(None);
+                                        payment_delete.set(None);
+                                        active.set(ActiveWindow::None);
+                                    } else {
+                                        payment_editor.set(None);
+                                        payment_delete.set(None);
+                                        active.set(ActiveWindow::OtherPayments);
+                                    }
+                                },
+                                span { class: "label",
+                                    i { class: "sq accent" }
+                                    span { "Other payments" }
+                                }
+                                span { class: "chevron",
+                                    svg { view_box: "0 0 12 12", fill: "none", stroke: "currentColor", stroke_width: "1.4", stroke_linecap: "square",
+                                        path { d: "m4 2.5 3.5 3.5L4 9.5" }
+                                    }
+                                }
+                            }
+                        }
+                        if edit_rate() {
+                            div { class: "chips overtime-chips",
+                                for (p, lbl) in [
+                                    (OvertimeRatePreset::X1, "×1"),
+                                    (OvertimeRatePreset::X15, "×1.5"),
+                                    (OvertimeRatePreset::X2, "×2"),
+                                ] {
+                                    button {
+                                        r#type: "button",
+                                        class: if current.overtime_preset == p { "chip active" } else { "chip" },
+                                        // Keep focus in the custom-rate input so its blur handler
+                                        // cannot remove this chip before the click selects it.
+                                        onmousedown: move |e| e.prevent_default(),
+                                        onclick: move |_| {
+                                            let custom = {
+                                                let mut st = state.write();
+                                                let md = st.current_mut();
+                                                md.overtime_preset = p;
+                                                md.overtime_custom
+                                            };
+                                            rate_draft.set(p.value(custom).to_string());
+                                            edit_rate.set(false);
+                                        },
+                                        "{lbl}"
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    button {
+                        r#type: "button",
+                        class: if open.is_settings() { "hud tax-row tax-btn active" } else { "hud tax-row tax-btn" },
+                        aria_label: format!("Taxes, {}", s.tax.summary()),
+                        aria_expanded: if open.is_settings() { "true" } else { "false" },
+                        onclick: move |_| toggle_settings(active),
+                        i { class: "cap" }
+                        span { class: "inner",
+                            span { class: "tax-label",
+                                i { class: "sq accent" }
+                                "TAXES"
+                            }
+                            span { class: "tax-value",
+                                span { "{s.tax.summary()}" }
+                                span { class: "tax-caret", "▾" }
+                            }
+                        }
+                    }
+                }
+
+                div { class: "stats",
+                    div { class: "summary-head", aria_hidden: "true",
+                        i { class: "sq accent" }
+                        span { "MONTHLY SUMMARY" }
+                        i { class: "line" }
+                        i { class: "hatch" }
+                        span { class: "code", "S-03" }
+                    }
+                    div { class: "summary-frame",
+                        i { class: "cap" }
+                        i { class: "cap-end" }
+                        i { class: "bottom-notch" }
+                        div { class: "summary-inner",
+                            div { class: "stat-row hero hourly-row",
+                                span { class: "k",
+                                    i { class: "bar" }
+                                    "NET HOURLY RATE"
+                                    if hourly_target_active {
+                                        span { class: "mode-tag", "TARGET" }
+                                    }
+                                }
+                                if hourly_editing {
+                                    span { class: "v hourly-rate-editor",
+                                        input { r#type: "text", inputmode: "decimal",
+                                            class: "hourly-rate-input",
+                                            aria_label: "Net hourly rate per hour",
+                                            value: "{hourly_draft_text}",
+                                            autofocus: true,
+                                            oninput: move |e| {
+                                                let text = sanitize(e.value());
+                                                hourly_draft.set(text.clone());
+                                                if let Some(rate) = calc::parse_hourly_target(&text) {
+                                                    state.write().current_mut().net_hourly_target = Some(rate);
+                                                }
+                                            },
+                                            onkeydown: move |event| match event.key() {
+                                                Key::Enter => finish_hourly_edit(edit_hourly, hourly_draft, hourly_baseline, state),
+                                                Key::Escape => cancel_hourly_edit(edit_hourly, hourly_draft, hourly_baseline, state),
+                                                _ => {}
+                                            },
+                                            onblur: move |_| finish_hourly_edit(edit_hourly, hourly_draft, hourly_baseline, state),
+                                        }
+                                        span { class: "unit", "BYN" }
+                                    }
+                                } else {
+                                    button { r#type: "button", class: "v hourly-rate-btn",
+                                        aria_label: format!("Edit net hourly rate, current {}", fmt_byr(hourly_display)),
+                                        aria_expanded: if hourly_target_active { "true" } else { "false" },
+                                        onclick: move |_| {
+                                            hourly_baseline.set(hourly_target);
+                                            hourly_draft.set(format!("{hourly_edit_start:.2}"));
+                                            edit_hourly.set(true);
+                                        },
+                                        "{fmt_byr(hourly_display)}"
+                                        span { class: "unit", "BYN" }
+                                    }
+                                }
+                            }
+                            if hourly_target_active {
+                                div { class: "rate-mode-bar",
+                                    span { class: "rate-mode-note",
+                                        if hourly_target_failed { "TARGET SAVED · GROSS UNAVAILABLE" } else { "GROSS LOCKED TO TARGET" }
+                                    }
+                                    button { r#type: "button", class: "manual-gross-btn",
+                                        aria_label: "Reset hourly target and return to manual gross",
+                                        onclick: move |_| reset_to_manual_gross(edit_hourly, hourly_draft, hourly_baseline, state),
+                                        "MANUAL GROSS"
+                                    }
+                                }
+                                if hourly_target_failed {
+                                    div { class: "rate-mode-warning", role: "alert",
+                                        "RATE NOT APPLIED — NEEDS PAID HOURS AND WITHHOLDINGS BELOW 100%"
+                                    }
+                                }
+                            }
+                            StatRow { k: "Working days", v: format!("{}", stats.working_days) }
+                            StatRow { k: "Working hours", v: format!("{} h", fmt_hours(stats.working_hours)) }
+                            div { class: "stat-row",
+                                span { class: "k", "OVERTIME" }
+                                span { class: "v",
+                                    "{fmt_hours(stats.overtime_hours)} h "
+                                    span { class: "mult", "× {rate}" }
+                                }
+                            }
+                            StatRow { k: "Overtime pay", v: format!("{} BYN", fmt_byr(stats.overtime_pay)),
+                                tone: if stats.overtime_pay > 0.0 { "pos".to_string() } else { String::new() } }
+                            StatRow { k: "Total hours", v: format!("{} h", fmt_hours(stats.total_hours)) }
+                            if s.tax.ndfl_enabled || s.tax.fszn_enabled || s.tax.union_enabled || stats.payments_tax > 0.0 {
+                                div { class: "stats-sep" }
+                            }
+                            if s.tax.ndfl_enabled {
+                                StatRow { k: "NDFL",
+                                    percent: Some(calc::fmt_percent(s.tax.ndfl_rate)),
+                                    v: fmt_byr(-stats.ndfl), accent: true }
+                            }
+                            if s.tax.fszn_enabled {
+                                StatRow { k: "FSZN",
+                                    percent: Some(calc::fmt_percent(s.tax.fszn_rate)),
+                                    v: fmt_byr(-stats.fszen), accent: true }
+                            }
+                            if s.tax.union_enabled {
+                                StatRow { k: "Trade union",
+                                    percent: Some(calc::fmt_percent(s.tax.union_rate)),
+                                    v: fmt_byr(-stats.union), accent: true }
+                            }
+                            if stats.payments_tax > 0.0 {
+                                // Payment amounts already live inside the entered Gross;
+                                // only their additional withholding is a separate NET deduction.
+                                StatRow { k: "Other payments tax",
+                                    percent: payments_tax_percent,
+                                    v: fmt_byr(-stats.payments_tax), accent: true }
+                            }
+                            if stats.deduction > 0.0 && s.tax.ndfl_enabled {
+                                StatRow { k: "Deduction", v: format!("+{}", fmt_byr(stats.deduction)), dim: true }
+                            }
+                        }
+                    }
+                }
+            }
+
+            div { class: "context-note",
+                i { class: "micro-sq" }
+                span { class: "text", "GROSS INCLUDES BASE SALARY + OTHER PAYMENTS" }
+                i { class: "end" }
+            }
+        }
+
+        if open == ActiveWindow::Period {
+            Modal {
+                title: "Period",
+                on_close: move |_| active.set(ActiveWindow::None),
+                on_apply: move |_| {},
+
+                h4 { "Month" }
+                div { class: "month-grid",
+                    for (i, m) in Month::ALL.iter().enumerate() {
+                        button {
+                            r#type: "button",
+                            class: if *m == s.current_month { "month-cell active" } else { "month-cell" },
+                            onclick: move |_| {
+                                state.write().switch_to(s.current_year, Month::ALL[i]);
+                                reset_month_ui(overtime_draft, overtime_baseline, day_editor, edit_rate, edit_hourly, hourly_draft, hourly_baseline);
+                            },
+                            "{m.name_en()}"
+                        }
+                    }
+                }
+                h4 { "Year" }
+                div { class: "year-row",
+                    button { r#type: "button", aria_label: "Previous year",
+                        onclick: move |_| {
+                            state.write().current_year -= 1;
+                            reset_month_ui(overtime_draft, overtime_baseline, day_editor, edit_rate, edit_hourly, hourly_draft, hourly_baseline);
+                        }, "◀" }
+                    span { class: "year-val", "{s.current_year}" }
+                    button { r#type: "button", aria_label: "Next year",
+                        onclick: move |_| {
+                            state.write().current_year += 1;
+                            reset_month_ui(overtime_draft, overtime_baseline, day_editor, edit_rate, edit_hourly, hourly_draft, hourly_baseline);
+                        }, "▶" }
+                }
+                button {
+                    r#type: "button",
+                    class: "btn timesheet-btn",
+                    onclick: move |_| {
+                        day_editor.set(None);
+                        active.set(ActiveWindow::Timesheet);
+                    },
+                    span { "Monthly timesheet" }
+                }
+                h4 { "Holidays this month" }
+                div { class: "hint", "◈ — floating holidays are calculated automatically" }
+                for h in holidays::for_month(s.current_year, s.current_month) {
+                    {
+                        let enabled = current.holiday_overrides.get(h.id).copied().unwrap_or(true);
+                        let id = h.id.to_string();
+                        let floating = h.floating;
+                        rsx! {
+                            label { class: "check-row",
+                                input { r#type: "checkbox", checked: enabled,
+                                    onchange: move |_| {
+                                        let mut st = state.write();
+                                        let md = st.current_mut();
+                                        let cur = md.holiday_overrides.get(&id).copied().unwrap_or(true);
+                                        md.holiday_overrides.insert(id.clone(), !cur);
+                                        overtime_draft.set(None);
+                                        overtime_baseline.set(None);
+                                        day_editor.set(None);
+                                    } }
+                                span { "{h.day:02} — {h.name}" if floating { " ◈" } }
+                            }
+                        }
+                    }
+                }
+                if !current.holiday_overrides.is_empty() {
+                    button { r#type: "button", class: "btn",
+                        onclick: move |_| {
+                            state.write().current_mut().holiday_overrides.clear();
+                            overtime_draft.set(None);
+                            overtime_baseline.set(None);
+                            day_editor.set(None);
+                        },
+                        span { "RESET TO DEFAULTS" } span { "↺" }
+                    }
+                }
+            }
+        }
+
+        if open == ActiveWindow::Timesheet {
+            {
+                let days = calc::month_days(&current, s.current_month, s.current_year, &s.schedule);
+                let first = calc::first_weekday_idx(s.current_year, s.current_month);
+                let total_work: f64 = days.iter().map(|d| d.work_hours).sum();
+                let total_ot: f64 = days.iter().map(|d| d.overtime_hours).sum();
+                let month_label = format!("{} {}", s.current_month.name_en_upper(), s.current_year);
+                let title = format!("Monthly timesheet — {month_label}");
+                rsx! {
+                    Modal {
+                        title: "{title}",
+                        on_close: move |_| {
+                            day_editor.set(None);
+                            active.set(ActiveWindow::None);
+                        },
+                        on_apply: move |_| {},
+
+                        div { class: "ts-weekdays",
+                            for name in DAY_NAMES { span { "{name}" } }
+                        }
+                        div { class: "ts-grid",
+                            for _ in 0..first { div { class: "ts-blank" } }
+                            for d in days.iter() {
+                                {
+                                    let dd = *d;
+                                    let cls = if dd.is_working() { "ts-cell working" } else { "ts-cell weekend" };
+                                    let hours = if dd.work_hours > 0.0 { format!("{} h", fmt_hours(dd.work_hours)) } else { String::new() };
+                                    let ot = if dd.overtime_hours > 0.0 { format!("+{}", fmt_hours(dd.overtime_hours)) } else { String::new() };
+                                    rsx! {
+                                        button {
+                                            r#type: "button",
+                                            class: "{cls}",
+                                            aria_label: format!("Day {}", dd.day),
+                                            onclick: move |_| {
+                                                day_editor.set(Some(DayDraft {
+                                                    day: dd.day,
+                                                    work: fmt_hours(dd.work_hours),
+                                                    overtime: fmt_hours(dd.overtime_hours),
+                                                }));
+                                            },
+                                            span { class: "ts-day", "{dd.day}" }
+                                            span { class: "ts-hours", "{hours}" }
+                                            if !ot.is_empty() {
+                                                span { class: "ts-ot", "{ot}" }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        div { class: "ts-summary",
+                            div { span { "Working hours" } span { "{fmt_hours(total_work)} h" } }
+                            div { span { "Overtime" } span { "{fmt_hours(total_ot)} h" } }
+                        }
+                    }
+                }
+            }
+        }
+
+        if open == ActiveWindow::Timesheet {
+            if let Some(de) = day_editor() {
+                {
+                    let title = format!("{} {}", s.current_month.name_en(), de.day);
+                    rsx! {
+                        Modal {
+                            title: "{title}",
+                            on_close: move |_| day_editor.set(None),
+                            on_apply: move |_| {
+                                let Some(dd) = day_editor() else { return; };
+                                let work = parse_money(&dd.work).clamp(0.0, 24.0);
+                                let overtime = parse_money(&dd.overtime).clamp(0.0, 12.0);
+                                {
+                                    let mut st = state.write();
+                                    let md = st.current_mut();
+                                    let entry = md.days.entry(dd.day).or_insert_with(DayEntry::default);
+                                    entry.work_hours = Some(work);
+                                    entry.overtime_hours = overtime;
+                                }
+                                overtime_draft.set(None);
+                                overtime_baseline.set(None);
+                                day_editor.set(None);
+                            },
+                            show_apply: true,
+                            apply_label: Some("Apply".to_string()),
+                            nested: true,
+
+                            div { class: "hint", "Working hours" }
+                            div { class: "field small",
+                                input { r#type: "text", inputmode: "decimal", placeholder: "0",
+                                    aria_label: "Working hours",
+                                    value: "{de.work}",
+                                    oninput: move |e| {
+                                        let v = sanitize(e.value());
+                                        if let Some(d) = day_editor.write().as_mut() { d.work = v; }
+                                    } }
+                                span { class: "unit", "h" }
+                            }
+                            div { class: "hint", "Overtime hours" }
+                            div { class: "field small",
+                                input { r#type: "text", inputmode: "decimal", placeholder: "0",
+                                    aria_label: "Overtime hours",
+                                    value: "{de.overtime}",
+                                    oninput: move |e| {
+                                        let v = sanitize(e.value());
+                                        if let Some(d) = day_editor.write().as_mut() { d.overtime = v; }
+                                    } }
+                                span { class: "unit", "h" }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if open == ActiveWindow::History {
+            Modal {
+                title: "Monthly pay history",
+                on_close: move |_| active.set(ActiveWindow::None),
+                on_apply: move |_| {},
+
+                {
+                    let entries: Vec<(String, MonthData)> = s.months.iter()
+                        .filter(|(_, data)| data.has_data())
+                        .map(|(k, data)| (k.clone(), data.clone()))
+                        .collect();
+                    if entries.is_empty() {
+                        rsx! { div { class: "hint", "No records yet. Enter an amount for a month to see it here." } }
+                    } else {
+                        rsx! {
+                            for (key, data) in entries.into_iter().rev() {
+                                {
+                                    let (year, month) = AppState::parse_key(&key);
+                                    let stats = calc::compute_for(&data, month, year, &s.schedule, &s.tax);
+                                    let is_current = s.current_year == year && s.current_month == month;
+                                    let key_click = key.clone();
+                                    let net_class = if stats.net < 0.0 { "hist-v accent negative" } else { "hist-v accent" };
+                                    rsx! {
+                                        div {
+                                            class: if is_current { "hist-row current" } else { "hist-row" },
+                                            onclick: move |_| {
+                                                let (y, m) = AppState::parse_key(&key_click);
+                                                state.write().switch_to(y, m);
+                                                reset_month_ui(overtime_draft, overtime_baseline, day_editor, edit_rate, edit_hourly, hourly_draft, hourly_baseline);
+                                                active.set(ActiveWindow::None);
+                                            },
+                                            div { class: "hist-head",
+                                                span { class: "hist-month", "{month.name_en_upper()} {year}" }
+                                                if is_current { span { class: "hist-badge", "CURRENT" } }
+                                            }
+                                            div { class: "hist-body",
+                                                div { class: "hist-kv",
+                                                    span { class: "hist-k", "GROSS" }
+                                                    span { class: "hist-v", "{fmt_byr(stats.gross)}" }
+                                                }
+                                                div { class: "hist-kv",
+                                                    span { class: "hist-k", "NET" }
+                                                    span { class: "{net_class}", "{fmt_byr(stats.net)}" }
+                                                }
+                                            }
+                                            div { class: "hist-meta",
+                                                "{stats.working_days} days · {fmt_hours(stats.working_hours)} h"
+                                                if stats.overtime_hours > 0.0 {
+                                                    " · overtime {fmt_hours(stats.overtime_hours)} h × {stats.overtime_rate}×"
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if open == ActiveWindow::OtherPayments {
+            Modal {
+                title: "Other payments",
+                on_close: move |_| {
+                    payment_editor.set(None);
+                    payment_delete.set(None);
+                    active.set(ActiveWindow::None);
+                },
+                on_apply: move |_| {},
+
+                div { class: "payments-toolbar",
+                    button {
+                        r#type: "button",
+                        class: "payment-add-btn",
+                        aria_label: "Add payment",
+                        title: "Add payment",
+                        onclick: move |_| {
+                            let tax = state.read().tax.clone();
+                            payment_editor.set(Some(PaymentDraft::new(&tax)));
+                        },
+                        svg {
+                            class: "icon",
+                            view_box: "0 0 24 24",
+                            width: "24",
+                            height: "24",
+                            fill: "none",
+                            stroke: "currentColor",
+                            stroke_width: "2",
+                            stroke_linecap: "round",
+                            stroke_linejoin: "round",
+                            path { d: "M12 5v14M5 12h14" }
+                        }
+                    }
+                }
+                div { class: "payments-sep" }
+                if payments.is_empty() {
+                    div { class: "hint payments-empty", "No payments yet. Tap + to add one." }
+                } else {
+                    div { class: "payment-list",
+                        for p in payments.iter() {
+                            {
+                                let p_row = p.clone();
+                                let p_edit = p.clone();
+                                let p_toggle = p.clone();
+                                let p_del = p.clone();
+                                let amount = parse_signed_money(&p.amount);
+                                let amount_class = if amount < 0.0 { "payment-amount amount-neg" } else { "payment-amount amount-pos" };
+                                let row_class = if p.enabled { "payment-row" } else { "payment-row disabled" };
+                                let check_class = if p.enabled { "payment-check on" } else { "payment-check off" };
+                                let check_label = if p.enabled { "Disable payment" } else { "Enable payment" };
+                                rsx! {
+                                    div { class: "{row_class}", key: "{p_row.id}",
+                                        button {
+                                            r#type: "button",
+                                            class: "payment-icon payment-edit",
+                                            aria_label: "Edit payment",
+                                            title: "Edit payment",
+                                            onclick: move |_| {
+                                                payment_editor.set(Some(PaymentDraft::from_payment(&p_edit)));
+                                            },
+                                            svg {
+                                                class: "icon",
+                                                view_box: "0 0 24 24",
+                                                width: "20",
+                                                height: "20",
+                                                fill: "none",
+                                                stroke: "currentColor",
+                                                stroke_width: "1.8",
+                                                stroke_linecap: "round",
+                                                stroke_linejoin: "round",
+                                                path { d: "M12 20h9" }
+                                                path { d: "M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4Z" }
+                                            }
+                                        }
+                                        div { class: "payment-text",
+                                            if !p.name.trim().is_empty() {
+                                                span { class: "payment-title", "{p.name}" }
+                                            }
+                                            span { class: "{amount_class}", "{fmt_byr(amount)} BYN" }
+                                        }
+                                        button {
+                                            r#type: "button",
+                                            class: "{check_class}",
+                                            aria_label: "{check_label}",
+                                            title: "{check_label}",
+                                            onclick: move |_| {
+                                                let mut st = state.write();
+                                                let md = st.current_mut();
+                                                if let Some(item) = md.payments.iter_mut().find(|x| x.id == p_toggle.id) {
+                                                    item.enabled = !item.enabled;
+                                                }
+                                            },
+                                            svg {
+                                                class: "icon",
+                                                view_box: "0 0 24 24",
+                                                width: "22",
+                                                height: "22",
+                                                fill: "none",
+                                                stroke: "currentColor",
+                                                stroke_width: "2.2",
+                                                stroke_linecap: "round",
+                                                stroke_linejoin: "round",
+                                                path { d: "M5 12.5l4.5 4.5L19 7" }
+                                            }
+                                        }
+                                        button {
+                                            r#type: "button",
+                                            class: "payment-icon payment-trash",
+                                            aria_label: "Delete payment",
+                                            title: "Delete payment",
+                                            onclick: move |_| {
+                                                payment_delete.set(Some(p_del.clone()));
+                                            },
+                                            svg {
+                                                class: "icon",
+                                                view_box: "0 0 24 24",
+                                                width: "20",
+                                                height: "20",
+                                                fill: "none",
+                                                stroke: "currentColor",
+                                                stroke_width: "1.8",
+                                                stroke_linecap: "round",
+                                                stroke_linejoin: "round",
+                                                path { d: "M3 6h18" }
+                                                path { d: "M8 6V4h8v2" }
+                                                path { d: "M19 6l-1 14H6L5 6" }
+                                                path { d: "M10 11v6M14 11v6" }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if open == ActiveWindow::OtherPayments {
+            if let Some(pd) = payment_editor() {
+                Modal {
+                    title: if pd.id.is_some() { "Edit payment".to_string() } else { "New payment".to_string() },
+                    on_close: move |_| payment_editor.set(None),
+                    on_apply: move |_| {
+                        let Some(pd) = payment_editor() else { return; };
+                        let amount = pd.amount_or_zero();
+                        let mut st = state.write();
+                        let md = st.current_mut();
+                        if let Some(id) = pd.id.clone() {
+                            if let Some(item) = md.payments.iter_mut().find(|p| p.id == id) {
+                                item.name = pd.name.clone();
+                                item.amount = amount;
+                                item.frequency = pd.frequency;
+                                item.custom_days = pd.custom_days.clone();
+                                item.taxed = pd.taxed;
+                                item.tax_ndfl = pd.tax_ndfl;
+                                item.tax_fszn = pd.tax_fszn;
+                                item.tax_union = pd.tax_union;
+                            }
+                        } else {
+                            let next_id = md.payments.iter()
+                                .filter_map(|p| p.id.parse::<u64>().ok())
+                                .max()
+                                .unwrap_or(0) + 1;
+                            md.payments.push(Payment {
+                                id: next_id.to_string(),
+                                name: pd.name.clone(),
+                                amount,
+                                frequency: pd.frequency,
+                                custom_days: pd.custom_days.clone(),
+                                enabled: true,
+                                taxed: pd.taxed,
+                                tax_ndfl: pd.tax_ndfl,
+                                tax_fszn: pd.tax_fszn,
+                                tax_union: pd.tax_union,
+                            });
+                        }
+                        drop(st);
+                        payment_editor.set(None);
+                    },
+                    show_apply: true,
+                    apply_label: Some("Save".to_string()),
+                    nested: true,
+
+                    div { class: "field small",
+                        span { class: "field-prefix", "Name" }
+                        input { r#type: "text", placeholder: "Optional", aria_label: "Name",
+                            value: "{pd.name}",
+                            oninput: move |e| {
+                                if let Some(d) = payment_editor.write().as_mut() { d.name = e.value(); }
+                            } }
+                    }
+                    div { class: "field small",
+                        span { class: "field-prefix", "Amount" }
+                        input { r#type: "text", inputmode: "decimal", placeholder: "0", aria_label: "Amount",
+                            value: "{pd.amount}",
+                            oninput: move |e| {
+                                let v = sanitize_signed(e.value());
+                                if let Some(d) = payment_editor.write().as_mut() { d.amount = v; }
+                            } }
+                        span { class: "unit", "BYN" }
+                    }
+                    h4 { "Frequency" }
+                    div { class: "freq-list",
+                        for f in PaymentFrequency::ALL {
+                            button {
+                                r#type: "button",
+                                class: if pd.frequency == f { "freq-option active" } else { "freq-option" },
+                                aria_pressed: if pd.frequency == f { "true" } else { "false" },
+                                onclick: move |_| {
+                                    if let Some(d) = payment_editor.write().as_mut() { d.frequency = f; }
+                                },
+                                "{f.label()}"
+                            }
+                        }
+                    }
+                    if pd.frequency == PaymentFrequency::Custom {
+                        {
+                            let cfirst = calc::first_weekday_idx(s.current_year, s.current_month);
+                            let cdays = s.current_month.days_in_month(s.current_year);
+                            let month_name = s.current_month.name_en();
+                            let year_now = s.current_year;
+                            rsx! {
+                                div { class: "custom-cal",
+                                    div { class: "hint", "Select the days of {month_name} {year_now}" }
+                                    div { class: "ts-weekdays",
+                                        for name in DAY_NAMES { span { "{name}" } }
+                                    }
+                                    div { class: "ts-grid",
+                                        for _ in 0..cfirst { div { class: "ts-blank" } }
+                                        for day in 1..=cdays {
+                                            {
+                                                let selected = pd.custom_days.contains(&day);
+                                                rsx! {
+                                                    button {
+                                                        r#type: "button",
+                                                        class: if selected { "cal-pick active" } else { "cal-pick" },
+                                                        aria_label: format!("Day {day}"),
+                                                        aria_pressed: if selected { "true" } else { "false" },
+                                                        onclick: move |_| {
+                                                            if let Some(d) = payment_editor.write().as_mut() {
+                                                                if d.custom_days.contains(&day) { d.custom_days.remove(&day); } else { d.custom_days.insert(day); }
+                                                            }
+                                                        },
+                                                        "{day}"
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    label { class: "check-row",
+                        input { r#type: "checkbox", checked: pd.taxed,
+                            onchange: move |e| {
+                                if let Some(d) = payment_editor.write().as_mut() { d.taxed = e.checked(); }
+                            } }
+                        span { "Taxed" }
+                    }
+                    if pd.taxed {
+                        div { class: "tax-pick-list",
+                            label { class: "check-row tax-option",
+                                input { r#type: "checkbox", checked: pd.tax_ndfl,
+                                    onchange: move |e| {
+                                        if let Some(d) = payment_editor.write().as_mut() { d.tax_ndfl = e.checked(); }
+                                    } }
+                                span { "NDFL" }
+                            }
+                            label { class: "check-row tax-option",
+                                input { r#type: "checkbox", checked: pd.tax_fszn,
+                                    onchange: move |e| {
+                                        if let Some(d) = payment_editor.write().as_mut() { d.tax_fszn = e.checked(); }
+                                    } }
+                                span { "FSZN" }
+                            }
+                            label { class: "check-row tax-option",
+                                input { r#type: "checkbox", checked: pd.tax_union,
+                                    onchange: move |e| {
+                                        if let Some(d) = payment_editor.write().as_mut() { d.tax_union = e.checked(); }
+                                    } }
+                                span { "Trade Union" }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if open == ActiveWindow::OtherPayments {
+            if payment_delete().is_some() {
+                Modal {
+                    title: "Delete payment",
+                    on_close: move |_| payment_delete.set(None),
+                    on_apply: move |_| {
+                        let Some(p) = payment_delete() else { return; };
+                        {
+                            let mut st = state.write();
+                            let md = st.current_mut();
+                            md.payments.retain(|x| x.id != p.id);
+                        }
+                        payment_delete.set(None);
+                    },
+                    show_apply: true,
+                    apply_label: Some("Yes".to_string()),
+                    close_label: Some("No".to_string()),
+                    nested: true,
+
+                    p { class: "confirm-text", "Are you sure you want to delete this payment?" }
+                }
+            }
+        }
+
+        if open == ActiveWindow::Settings {
+            Modal {
+                title: "Additional settings",
+                on_close: move |_| active.set(ActiveWindow::None),
+                on_apply: move |_| {},
+
+                div { class: "hint", "Select a section to open it in a separate window." }
+                div { class: "settings-list",
+                    for (section, title, description) in SETTINGS_ITEMS {
+                        button {
+                            r#type: "button",
+                            class: "settings-row",
+                            onclick: move |_| {
+                                draft.set(SettingsDraft::from_state(&state()));
+                                preset_choice.set(None);
+                                active.set(ActiveWindow::from_section(section));
+                            },
+                            span { class: "settings-row-text",
+                                span { class: "settings-row-title", "{title}" }
+                                span { class: "settings-row-desc", "{description}" }
+                            }
+                            svg {
+                                class: "icon settings-row-chevron",
+                                view_box: "0 0 24 24",
+                                width: "20",
+                                height: "20",
+                                fill: "none",
+                                stroke: "currentColor",
+                                stroke_width: "2",
+                                stroke_linecap: "round",
+                                stroke_linejoin: "round",
+                                    path { d: "M9 5l7 7-7 7" }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if open == ActiveWindow::Ndfl {
+            Modal {
+                title: "Income tax (NDFL)",
+                on_close: move |_| active.set(ActiveWindow::None),
+                on_apply: move |_| {
+                    let draft_value = draft();
+                    let mut st = state.write();
+                    apply_section(&mut st, &draft_value, SettingsSection::Ndfl);
+                    drop(st);
+                    active.set(ActiveWindow::None);
+                },
+                show_apply: true,
+
+                CheckRow { label: "Withhold income tax", value: d.tax.ndfl_enabled,
+                    on_toggle: move |v| draft.write().tax.ndfl_enabled = v }
+                if d.tax.ndfl_enabled {
+                    div { class: "field small",
+                        span { class: "field-prefix", "Rate" }
+                        input { r#type: "text", inputmode: "decimal",
+                            value: "{(d.tax.ndfl_rate * 100.0)}",
+                            oninput: move |e| draft.write().tax.ndfl_rate = parse_money(&e.value()) / 100.0 }
+                        span { class: "unit", "%" }
+                    }
+                    CheckRow { label: "Progressive", value: d.tax.ndfl_progressive,
+                        on_toggle: move |v| draft.write().tax.ndfl_progressive = v }
+                    if d.tax.ndfl_progressive {
+                        div { class: "field small",
+                            span { class: "field-prefix", "Above" }
+                            input { r#type: "text", inputmode: "decimal",
+                                value: "{d.tax.ndfl_prog_threshold}",
+                                oninput: move |e| draft.write().tax.ndfl_prog_threshold = parse_money(&e.value()) }
+                            span { class: "unit", "BYN" }
+                        }
+                        div { class: "field small",
+                            span { class: "field-prefix", "Rate" }
+                            input { r#type: "text", inputmode: "decimal",
+                                value: "{(d.tax.ndfl_prog_rate * 100.0)}",
+                                oninput: move |e| draft.write().tax.ndfl_prog_rate = parse_money(&e.value()) / 100.0 }
+                            span { class: "unit", "%" }
+                        }
+                    }
+                }
+            }
+        }
+
+        if open == ActiveWindow::Deduction {
+            Modal {
+                title: "Standard deduction",
+                on_close: move |_| active.set(ActiveWindow::None),
+                on_apply: move |_| {
+                    let draft_value = draft();
+                    let mut st = state.write();
+                    apply_section(&mut st, &draft_value, SettingsSection::Deduction);
+                    drop(st);
+                    active.set(ActiveWindow::None);
+                },
+                show_apply: true,
+
+                CheckRow { label: "Apply when income ≤ 31.35 × base value", value: d.tax.std_deduction,
+                    on_toggle: move |v| draft.write().tax.std_deduction = v }
+                div { class: "field small",
+                    span { class: "field-prefix", "Base value" }
+                    input { r#type: "text", inputmode: "decimal",
+                        value: "{d.tax.base_value}",
+                        oninput: move |e| draft.write().tax.base_value = parse_money(&e.value()) }
+                    span { class: "unit", "BYN" }
+                }
+                div { class: "hint", "Deduction = base value × 4.8 = {fmt_byr(d.tax.base_value * 4.8)}" }
+            }
+        }
+
+        if open == ActiveWindow::Children {
+            Modal {
+                title: "Children",
+                on_close: move |_| active.set(ActiveWindow::None),
+                on_apply: move |_| {
+                    let draft_value = draft();
+                    let mut st = state.write();
+                    apply_section(&mut st, &draft_value, SettingsSection::Children);
+                    drop(st);
+                    active.set(ActiveWindow::None);
+                },
+                show_apply: true,
+
+                div { class: "field small",
+                    span { class: "field-prefix", "Count" }
+                    input { r#type: "text", inputmode: "numeric",
+                        value: "{d.tax.children}",
+                        oninput: move |e| draft.write().tax.children = e.value().parse().unwrap_or(0) }
+                    span { class: "unit", "children" }
+                }
+                div { class: "field small",
+                    span { class: "field-prefix", "Per child" }
+                    input { r#type: "text", inputmode: "decimal",
+                        value: "{d.tax.child_deduction}",
+                        oninput: move |e| draft.write().tax.child_deduction = parse_money(&e.value()) }
+                    span { class: "unit", "BYN" }
+                }
+            }
+        }
+
+        if open == ActiveWindow::Funds {
+            Modal {
+                title: "FSZN & trade union",
+                on_close: move |_| active.set(ActiveWindow::None),
+                on_apply: move |_| {
+                    let draft_value = draft();
+                    let mut st = state.write();
+                    apply_section(&mut st, &draft_value, SettingsSection::Funds);
+                    drop(st);
+                    active.set(ActiveWindow::None);
+                },
+                show_apply: true,
+
+                CheckRow { label: "FSZN 1%", value: d.tax.fszn_enabled,
+                    on_toggle: move |v| draft.write().tax.fszn_enabled = v }
+                CheckRow { label: "Trade union 1%", value: d.tax.union_enabled,
+                    on_toggle: move |v| draft.write().tax.union_enabled = v }
+            }
+        }
+
+        if open == ActiveWindow::Schedule {
+            Modal {
+                title: "Weekly schedule",
+                on_close: move |_| active.set(ActiveWindow::None),
+                on_apply: move |_| {
+                    let draft_value = draft();
+                    let mut st = state.write();
+                    apply_section(&mut st, &draft_value, SettingsSection::Schedule);
+                    drop(st);
+                    active.set(ActiveWindow::None);
+                },
+                show_apply: true,
+
+                div { class: "hint", "Hours per day for each day of the week" }
+                for (i, name) in DAY_NAMES.iter().enumerate() {
+                    div { class: "field",
+                        span { class: "field-prefix", "{name}" }
+                        input { r#type: "text", inputmode: "decimal",
+                            value: "{d.schedule.hours[i]}",
+                            oninput: move |e| {
+                                let v = parse_money(&e.value()) as f32;
+                                draft.write().schedule.hours[i] = v;
+                            } }
+                        span { class: "unit", "h" }
+                    }
+                }
+                div { class: "hint", "Total per week: {d.schedule.hours.iter().sum::<f32>()} h" }
+            }
+        }
+
+        if open == ActiveWindow::Presets {
+            Modal {
+                title: "Quick presets",
+                on_close: move |_| active.set(ActiveWindow::None),
+                on_apply: move |_| {
+                    let draft_value = draft();
+                    let mut st = state.write();
+                    apply_section(&mut st, &draft_value, SettingsSection::Presets);
+                    drop(st);
+                    active.set(ActiveWindow::None);
+                },
+                show_apply: true,
+
+                div { class: "hint", "Choose a ready-made tax preset." }
+                div { class: "preset-list",
+                    for preset in TaxPreset::ALL {
+                        button {
+                            r#type: "button",
+                            class: if preset_choice() == Some(preset) { "preset-row active" } else { "preset-row" },
+                            onclick: move |_| {
+                                {
+                                    let mut draft_guard = draft.write();
+                                    preset.apply(&mut draft_guard.tax);
+                                }
+                                preset_choice.set(Some(preset));
+                            },
+                            span { class: "preset-name", "{preset.label()}" }
+                            if preset_choice() == Some(preset) {
+                                span { class: "preset-check", "✓" }
+                            }
+                        }
+                    }
+                }
+                div { class: "hint", "Current: {d.tax.summary()}." }
+                div { class: "hint", "The preset changes only taxes and withholdings; the weekly schedule stays unchanged." }
+            }
+        }
+    }
+}
+
+#[component]
+fn StatRow(
+    k: String,
+    v: String,
+    #[props(default)] accent: bool,
+    #[props(default)] dim: bool,
+    #[props(default)] tone: String,
+    #[props(default)] percent: Option<String>,
+) -> Element {
+    let (row_class, value_class) = if tone == "pos" {
+        ("stat-row", "v amount-pos")
+    } else if tone == "neg" {
+        ("stat-row", "v amount-neg")
+    } else {
+        match (accent, dim) {
+            (true, _) => ("stat-row deduction", "v accent"),
+            (_, true) => ("stat-row credit", "v dim"),
+            _ => ("stat-row", "v"),
+        }
+    };
+    rsx! {
+        div { class: "{row_class}",
+            span { class: "k",
+                "{k}"
+                if let Some(percent) = percent {
+                    span { class: "percent", "{percent}" }
+                }
+            }
+            span { class: "{value_class}", "{v}" }
+        }
+    }
+}
+
+#[component]
+fn CheckRow(label: String, value: bool, on_toggle: EventHandler<bool>) -> Element {
+    rsx! {
+        label { class: "check-row",
+            input { r#type: "checkbox", checked: value,
+                onchange: move |e| on_toggle.call(e.checked()) }
+            span { "{label}" }
+        }
+    }
+}
+
+#[component]
+fn Modal(
+    title: String,
+    on_close: EventHandler<()>,
+    on_apply: EventHandler<()>,
+    #[props(default)] show_apply: bool,
+    #[props(default)] nested: bool,
+    #[props(default)]
+    close_label: Option<String>,
+    #[props(default)]
+    apply_label: Option<String>,
+    children: Element,
+) -> Element {
+    let close_text = close_label.unwrap_or_else(|| "Close".to_string());
+    let apply_text = apply_label.unwrap_or_else(|| "Apply".to_string());
+    let overlay_class = if nested { "overlay nested" } else { "overlay" };
+    rsx! {
+        // The overlay starts below the sticky header, so the header icons stay
+        // visible and can toggle the open window.
+        div {
+            class: "{overlay_class}",
+            onclick: move |_| on_close.call(()),
+
+            div {
+                class: "modal",
+                role: "dialog",
+                aria_modal: "true",
+                aria_label: "{title}",
+                onclick: move |e| e.stop_propagation(),
+
+                div { class: "modal-header",
+                    h2 { class: "modal-title", "{title}" }
+                    button {
+                        r#type: "button",
+                        class: "icon-btn modal-close",
+                        aria_label: "Close window",
+                        onclick: move |_| on_close.call(()),
+                        span { class: "icon-frame",
+                            svg {
+                                class: "icon",
+                                view_box: "0 0 24 24",
+                                fill: "none",
+                                stroke: "currentColor",
+                                stroke_width: "2",
+                                stroke_linecap: "round",
+                                stroke_linejoin: "round",
+                                path { d: "M6 6l12 12M18 6L6 18" }
+                            }
+                        }
+                    }
+                }
+
+                div { class: "modal-body", {children} }
+
+                div { class: "modal-actions",
+                    button {
+                        r#type: "button",
+                        class: "btn btn-secondary",
+                        onclick: move |_| on_close.call(()),
+                        "{close_text}"
+                    }
+                    if show_apply {
+                        button {
+                            r#type: "button",
+                            class: "btn btn-primary",
+                            onclick: move |_| on_apply.call(()),
+                            "{apply_text}"
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rate_width_estimate_scales_long_custom_values_to_the_real_container() {
+        let medium = rate_width_em("1.45×");
+        let long = rate_width_em("1.2345×");
+        let longer = rate_width_em("1.23456×");
+        assert!(0.0 < medium && medium < long && long < longer);
+        assert_eq!(rate_width_em(""), 0.0);
+        // These are the tightest content widths checked on Android text metrics.
+        for available in [31.4_f64, 35.1] {
+            for label in ["1.45×", "1.2345×", "1.23456×", "100×", "1.455×"] {
+                let em = rate_width_em(label);
+                // The coefficient font was reduced to 75% of its former
+                // 19.5px ceiling; very long custom values still fit the
+                // button and stay above the 7px floor.
+                let font = (available / em).min(14.625);
+                assert!(em * font <= available + 1e-9, "{label} at {available}px");
+                assert!(font >= 7.0, "{label} stays legible at {available}px");
+                let reciprocal = em.recip();
+                assert!(available * reciprocal * em <= available + 1e-9);
+            }
+        }
+    }
+
+    #[test]
+    fn automata_sheet_contains_approved_tokens_and_coefficient_cap() {
+        let css = format!(
+            "{}\n{}",
+            include_str!("../assets/automata-fonts.css"),
+            include_str!("../assets/automata.css")
+        );
+        for required in [
+            "@font-face",
+            "Barlow Semi Condensed",
+            "IBM Plex Mono",
+            "#000000",
+            "#f1f1f3",
+            "#9b9ba1",
+            "#ff8a1f",
+            "#4ed37a",
+            "#ff5c5c",
+            "14.625px",
+            "prefers-reduced-motion",
+            "data:font/woff2;base64,",
+        ] {
+            assert!(css.contains(required), "automata.css must define {required}");
+        }
+    }
+
+    #[test]
+    fn bundled_display_and_mono_fonts_are_woff2_assets() {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets").join("fonts");
+        for name in [
+            "barlow-semi-condensed-300.woff2",
+            "barlow-semi-condensed-400.woff2",
+            "barlow-semi-condensed-500.woff2",
+            "barlow-semi-condensed-600.woff2",
+            "ibm-plex-mono-400.woff2",
+            "ibm-plex-mono-500.woff2",
+        ] {
+            let bytes = std::fs::read(root.join(name)).unwrap_or_else(|error| panic!("{name}: {error}"));
+            assert_eq!(&bytes[..4], b"wOF2", "{name} must be a WOFF2 font");
+            assert!(bytes.len() > 10_000, "{name} must not be an empty placeholder");
+        }
+    }
+
+    #[test]
+    fn automata_sheet_keeps_touch_targets_and_modal_safe_area() {
+        let css = include_str!("../assets/automata.css");
+        let rule = |selector: &str| {
+            let start = css.find(selector).unwrap_or_else(|| panic!("missing rule {selector}"));
+            let rest = &css[start..];
+            let end = rest.find('}').unwrap_or_else(|| panic!("unterminated rule {selector}"));
+            &rest[..end]
+        };
+
+        assert!(rule(".period-trigger").contains("min-height: 44px;"));
+        assert!(rule(".header > .icon-btn").contains("width: 44px;"));
+        assert!(rule(".header > .icon-btn").contains("height: 44px;"));
+        assert!(rule(".icon-btn.modal-close").contains("width: 44px;"));
+        assert!(rule(".icon-btn.modal-close").contains("height: 44px;"));
+        assert!(rule(".tax-row.tax-btn").contains("height: 44px;"));
+        assert!(rule(".chip").contains("min-height: 44px;"));
+        assert!(rule(".month-cell").contains("min-height: 44px;"));
+        assert!(rule(".year-row button").contains("height: 44px;"));
+        assert!(rule(".payment-add-btn").contains("width: 44px;"));
+        assert!(rule(".payment-icon,").contains("height: 44px;"));
+        assert!(rule(".freq-option").contains("min-height: 44px;"));
+        assert!(rule(".cal-pick").contains("min-height: 44px;"));
+        assert!(rule(".other-btn").contains("min-height: 45px;"));
+        assert!(rule(".overlay").contains("calc(46px + env(safe-area-inset-bottom, 0px))"));
+        assert!(rule(".overtime-rate.rate-field input").contains("font-weight: 500;"));
+        assert!(rule(".hourly-rate-btn").contains("min-width: 44px;"));
+        assert!(rule(".hourly-rate-btn").contains("min-height: 44px;"));
+        assert!(rule(".hourly-rate-input").contains("height: 44px;"));
+        assert!(rule(".manual-gross-btn").contains("min-height: 44px;"));
+        assert!(rule(".stat-row .k .percent").contains("white-space: nowrap;"));
+        assert!(rule(".rate-mode-note").contains("white-space: nowrap;"));
+    }
+
+    #[test]
+    fn visible_application_name_and_brand_match_the_requested_spelling() {
+        assert_eq!(APP_NAME, "Salary/collector");
+        assert_eq!(format!("{BRAND_LEFT} / {BRAND_RIGHT}"), "SALARY / COLLECTOR");
+        let css = include_str!("../assets/automata.css");
+        assert!(css.contains("font-size: clamp(15px, 4.85vw, 19px);"));
+    }
+}

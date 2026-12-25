@@ -1,0 +1,1400 @@
+:root {
+    --bg: #000000;
+    --surface: #0e0e10;
+    --surface-2: #151517;
+    --surface-3: #1c1c1f;
+    --border: #27272b;
+    --border-soft: rgba(255, 255, 255, 0.08);
+    --text: #f1f1f3;
+    --muted: #9b9ba1;
+    --faint: #66666c;
+    --accent: #ff8a1f;
+    --accent-strong: #ffab5c;
+    --accent-soft: rgba(255, 138, 31, 0.12);
+    --positive: #4ed37a;
+    --negative: #ff5c5c;
+    --header-h: 64px;
+    --radius: 16px;
+    color-scheme: dark;
+}
+
+*,
+*::before,
+*::after {
+    box-sizing: border-box;
+}
+
+html {
+    margin: 0;
+    padding: 0;
+    min-height: 100%;
+    background: #000000;
+}
+
+body {
+    margin: 0;
+    padding: 0;
+    min-height: 100%;
+    background: #000000;
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Noto Sans", Arial, sans-serif;
+    font-size: 16px;
+    line-height: 1.4;
+    -webkit-text-size-adjust: 100%;
+    -webkit-tap-highlight-color: transparent;
+}
+
+button,
+input {
+    font: inherit;
+    color: inherit;
+}
+
+button {
+    cursor: pointer;
+}
+
+button:focus-visible,
+input:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+}
+
+.icon {
+    display: block;
+    flex-shrink: 0;
+}
+
+.amount-pos {
+    color: var(--positive);
+}
+
+.amount-neg {
+    color: var(--negative);
+}
+
+.app {
+    width: 100%;
+    max-width: 560px;
+    min-height: 100vh;
+    min-height: 100dvh;
+    margin: 0 auto;
+    padding: 0 16px calc(32px + env(safe-area-inset-bottom, 0px));
+}
+
+.workspace,
+.input-column {
+    min-width: 0;
+}
+
+/* Header: history on the left, settings on the right. */
+.header {
+    position: sticky;
+    top: 0;
+    z-index: 100;
+    display: grid;
+    grid-template-columns: 48px minmax(0, 1fr) 48px;
+    align-items: center;
+    height: var(--header-h);
+    margin: 0 -16px;
+    padding: 0 10px;
+    background: #000000;
+    border-bottom: 1px solid var(--border-soft);
+}
+
+.header-slot {
+    display: flex;
+    align-items: center;
+}
+
+.header-slot-left {
+    justify-content: flex-start;
+}
+
+.header-slot-right {
+    justify-content: flex-end;
+}
+
+.title {
+    min-width: 0;
+    overflow: hidden;
+    color: #d8d8dc;
+    font-size: 14px;
+    font-weight: 700;
+    letter-spacing: 0.17em;
+    text-align: center;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.icon-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 44px;
+    height: 44px;
+    padding: 0;
+    color: var(--muted);
+    background: transparent;
+    border: none;
+    border-radius: 0;
+    transition: color 0.15s ease, transform 0.1s ease;
+}
+
+.icon-btn:active {
+    transform: scale(0.94);
+    color: var(--accent);
+}
+
+.icon-btn.active {
+    color: var(--accent);
+    background: transparent;
+    border: none;
+}
+
+/* Main controls: ordinary buttons are borderless and blend into the black background. */
+.app > .btn,
+.input-column > .btn {
+    justify-content: space-between;
+    text-align: left;
+}
+
+.btn {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    width: 100%;
+    min-height: 48px;
+    padding: 11px 14px;
+    color: var(--text);
+    font-weight: 600;
+    line-height: 1.25;
+    background: transparent;
+    border: none;
+    border-radius: 0;
+    box-shadow: none;
+    transition: color 0.15s ease, transform 0.1s ease;
+}
+
+.btn:active {
+    transform: scale(0.985);
+    color: var(--accent);
+    background: transparent;
+}
+
+.btn.active {
+    color: var(--accent);
+    border: none;
+    box-shadow: none;
+}
+
+.period-btn {
+    margin-top: 16px;
+    padding: 12px 6px;
+    background: transparent;
+}
+
+.period-btn.active {
+    position: relative;
+    z-index: 95;
+}
+
+.tax-btn {
+    margin-top: 24px;
+    padding-left: 6px;
+    padding-right: 6px;
+}
+
+.timesheet-btn {
+    margin-top: 10px;
+    color: var(--accent);
+    justify-content: center;
+}
+
+.timesheet-btn:active {
+    color: var(--accent-strong);
+}
+
+.period-btn span:first-child {
+    color: var(--muted);
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.09em;
+}
+
+.period-btn span:last-child {
+    color: var(--accent);
+    font-size: 14px;
+    font-weight: 700;
+}
+
+.section-label {
+    margin: 24px 0 8px;
+    color: var(--muted);
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.1em;
+    text-transform: uppercase;
+}
+
+.field {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    width: 100%;
+    min-width: 0;
+    min-height: 52px;
+    padding: 3px 14px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.field:focus-within {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+.field input {
+    flex: 1 1 auto;
+    width: 100%;
+    min-width: 0;
+    padding: 10px 0;
+    color: var(--text);
+    font-size: 20px;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    background: transparent;
+    border: 0;
+    outline: none;
+}
+
+.field input::placeholder {
+    color: var(--faint);
+}
+
+.field.small {
+    min-height: 48px;
+    margin-bottom: 8px;
+}
+
+.field.small input {
+    font-size: 16px;
+}
+
+.field-prefix {
+    flex: 0 0 72px;
+    min-width: 0;
+    color: var(--muted);
+    font-size: 14px;
+    font-weight: 500;
+}
+
+.field.small .field-prefix {
+    flex-basis: 88px;
+}
+
+.unit {
+    flex-shrink: 0;
+    color: var(--muted);
+    font-size: 13px;
+    font-weight: 600;
+}
+
+.dual-labels {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 28px minmax(0, 1fr);
+    margin: 20px 0 8px;
+    color: var(--muted);
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+}
+
+.dual-labels span:nth-child(2) {
+    grid-column: 3;
+    text-align: right;
+}
+
+.dual-row {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 28px minmax(0, 1fr);
+    align-items: center;
+}
+
+.dual-row .net {
+    grid-column: 3;
+}
+
+.gross-value {
+    color: var(--text);
+    font-size: 20px;
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+    overflow-wrap: anywhere;
+}
+
+.gross-value.amount-pos {
+    color: var(--positive);
+}
+
+.gross-value.amount-neg {
+    color: var(--negative);
+}
+
+.net-value {
+    color: var(--positive);
+    font-size: 20px;
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+    overflow-wrap: anywhere;
+}
+
+.net-value.amount-pos {
+    color: var(--positive);
+}
+
+.net-value.amount-neg {
+    color: var(--negative);
+}
+
+.chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-top: 10px;
+}
+
+.overtime-block {
+    min-width: 0;
+}
+
+.overtime-labels {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 28px minmax(0, 1fr);
+    margin: 20px 0 8px;
+    color: var(--muted);
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+}
+
+.overtime-pair-labels {
+    display: grid;
+    grid-column: 1;
+    grid-template-columns: minmax(0, 3fr) minmax(0, 1fr);
+    gap: 6px;
+    min-width: 0;
+}
+
+.overtime-pair-labels span:last-child {
+    text-align: center;
+}
+
+.overtime-row {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 28px minmax(0, 1fr);
+    align-items: stretch;
+}
+
+.overtime-pair {
+    display: grid;
+    grid-column: 1;
+    grid-template-columns: minmax(0, 3fr) minmax(0, 1fr);
+    align-items: end;
+    gap: 6px;
+    min-width: 0;
+}
+
+.overtime-pair .field {
+    min-width: 0;
+}
+
+.overtime-hours {
+    padding: 3px 6px 3px 9px;
+    gap: 5px;
+}
+
+.overtime-hours input {
+    font-size: clamp(16px, 4.6vw, 20px);
+}
+
+/* RATE is 3/4 as tall as OVERTIME HOURS and shares its bottom edge. */
+.overtime-rate {
+    container-type: inline-size;
+    justify-content: center;
+    align-self: end;
+    height: 39px;
+    min-height: 39px;
+    overflow: hidden;
+    padding: 2px 1px;
+    color: var(--text);
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+    line-height: 1;
+    letter-spacing: -0.02em;
+    text-align: center;
+    white-space: nowrap;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+}
+
+.overtime-rate-value {
+    min-width: 0;
+    font-size: 14.625px; /* coefficient: 19.5px × 0.75 */
+}
+
+.overtime-rate-value.custom,
+.overtime-rate.editing input.custom {
+    font-size: 9.75px; /* 13px × 0.75 */
+}
+
+button.overtime-rate:active {
+    transform: scale(0.97);
+    color: var(--accent);
+}
+
+.overtime-rate.editing {
+    padding: 2px 1px;
+}
+
+.overtime-rate.editing input {
+    padding: 1px 0;
+    font-size: 14.625px;
+    font-weight: 700;
+    line-height: 1;
+    letter-spacing: -0.02em;
+    text-align: center;
+}
+
+.overtime-chips {
+    width: calc(50% - 14px);
+    gap: 6px;
+}
+
+.overtime-chips .chip {
+    min-height: 36px;
+    padding: 7px 10px;
+    font-size: 13px;
+}
+
+.chip {
+    min-height: 40px;
+    padding: 8px 12px;
+    color: var(--muted);
+    font-size: 14px;
+    font-weight: 600;
+    background: transparent;
+    border: none;
+    border-radius: 0;
+    transition: color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.chip.active {
+    color: var(--accent);
+    background: transparent;
+    border: none;
+    box-shadow: inset 0 -2px 0 0 var(--accent);
+}
+
+.other-payments-btn {
+    grid-column: 3;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    width: 100%;
+    min-height: 52px;
+    padding: 3px 6px;
+    color: var(--text);
+    font-size: clamp(13px, 3.8vw, 15px);
+    font-weight: 600;
+    line-height: 1.2;
+    text-align: center;
+    background: transparent;
+    border: none;
+    border-radius: 0;
+    transition: color 0.15s ease, transform 0.1s ease;
+}
+
+.other-payments-btn:active {
+    transform: scale(0.98);
+    color: var(--accent);
+}
+
+.other-payments-btn.active {
+    color: var(--accent);
+}
+
+/* Monthly statistics. */
+.stats {
+    min-width: 0;
+    margin-top: 24px;
+    overflow: hidden;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 18px;
+}
+
+.stats-header {
+    padding: 13px 16px;
+    color: var(--muted);
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.11em;
+    background: transparent;
+    border-bottom: 1px solid var(--border);
+}
+
+.stats-body {
+    padding: 6px 16px 10px;
+}
+
+.stat-row {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 8px 0;
+}
+
+.stat-row .k {
+    min-width: 0;
+    color: var(--muted);
+    font-size: 12px;
+    letter-spacing: 0.04em;
+}
+
+.stat-row .v {
+    flex-shrink: 0;
+    font-size: 15px;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    text-align: right;
+}
+
+.stat-row .v.accent {
+    color: var(--negative);
+}
+
+.stat-row .v.dim {
+    color: var(--positive);
+}
+
+.stat-row .v.amount-pos {
+    color: var(--positive);
+}
+
+.stat-row .v.amount-neg {
+    color: var(--negative);
+}
+
+.stats-sep {
+    height: 1px;
+    margin: 6px 0;
+    background: var(--border);
+}
+
+/* Modal windows: below the header so the header icons remain usable. */
+.overlay {
+    position: fixed;
+    inset: var(--header-h) 0 0 0;
+    z-index: 90;
+    display: flex;
+    align-items: flex-end;
+    justify-content: center;
+    /* Leave room for the active Period button so tall windows never cover it. */
+    padding: 76px 12px 12px;
+    overflow: hidden;
+    background: rgba(0, 0, 0, 0.74);
+    -webkit-backdrop-filter: blur(3px);
+    backdrop-filter: blur(3px);
+    animation: overlay-in 0.16s ease-out;
+}
+
+.overlay.nested {
+    z-index: 120;
+    background: rgba(0, 0, 0, 0.6);
+}
+
+.modal {
+    display: flex;
+    flex-direction: column;
+    width: min(100%, 560px);
+    max-height: calc(100vh - var(--header-h) - 88px);
+    max-height: calc(100dvh - var(--header-h) - 88px);
+    overflow: hidden;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 24px;
+    box-shadow: 0 24px 60px rgba(0, 0, 0, 0.6);
+    animation: modal-in 0.2s cubic-bezier(0.22, 0.8, 0.3, 1);
+}
+
+.modal-header {
+    display: flex;
+    flex: 0 0 auto;
+    align-items: center;
+    gap: 12px;
+    padding: 16px 14px 10px 20px;
+}
+
+.modal-title {
+    flex: 1 1 auto;
+    min-width: 0;
+    margin: 0;
+    color: var(--text);
+    font-size: 20px;
+    font-weight: 700;
+    line-height: 1.25;
+    letter-spacing: -0.01em;
+}
+
+.modal-close {
+    flex-shrink: 0;
+    color: var(--accent);
+    background: transparent;
+    border: none;
+}
+
+.modal-body {
+    flex: 1 1 auto;
+    min-height: 0;
+    padding: 4px 20px 18px;
+    overflow-x: hidden;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    -webkit-overflow-scrolling: touch;
+}
+
+.modal-body h4 {
+    margin: 18px 0 8px;
+    color: var(--muted);
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.1em;
+    text-transform: uppercase;
+}
+
+.modal-body h4:first-child {
+    margin-top: 6px;
+}
+
+.modal-body > .btn {
+    margin-top: 8px;
+}
+
+.modal-actions {
+    display: flex;
+    flex: 0 0 auto;
+    gap: 10px;
+    padding: 12px 20px calc(14px + env(safe-area-inset-bottom, 0px));
+    background: var(--surface);
+    border-top: 1px solid var(--border);
+}
+
+.modal-actions .btn {
+    flex: 1 1 0;
+    width: auto;
+    min-width: 0;
+}
+
+.btn-primary {
+    color: var(--accent);
+    font-weight: 700;
+    background: transparent;
+    border: none;
+}
+
+.btn-primary:active {
+    color: var(--accent-strong);
+    background: transparent;
+}
+
+.btn-secondary {
+    color: var(--muted);
+    background: transparent;
+}
+
+.btn-secondary:active {
+    color: var(--text);
+    background: transparent;
+}
+
+.hint {
+    margin: 6px 0 12px;
+    color: var(--muted);
+    font-size: 13px;
+    line-height: 1.45;
+}
+
+.check-row {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    min-height: 48px;
+    padding: 7px 0;
+    color: var(--text);
+    font-size: 15px;
+    cursor: pointer;
+}
+
+.check-row input[type="checkbox"] {
+    flex-shrink: 0;
+    width: 20px;
+    height: 20px;
+    margin: 0;
+    accent-color: var(--accent);
+}
+
+/* Period picker. */
+.month-grid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 4px 8px;
+}
+
+.month-cell {
+    min-height: 44px;
+    padding: 8px 4px;
+    color: var(--text);
+    font-size: 14px;
+    font-weight: 600;
+    background: transparent;
+    border: none;
+    border-radius: 0;
+    transition: color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.month-cell.active {
+    color: var(--accent);
+    background: transparent;
+    border: none;
+    box-shadow: inset 0 -2px 0 0 var(--accent);
+}
+
+.year-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+}
+
+.year-row button {
+    width: 48px;
+    height: 48px;
+    color: var(--text);
+    font-size: 17px;
+    background: transparent;
+    border: none;
+    border-radius: 0;
+}
+
+.year-row button:active {
+    color: var(--accent);
+}
+
+.year-val {
+    color: var(--accent);
+    font-size: 22px;
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+}
+
+/* Monthly payment log / history. */
+.hist-row {
+    margin-bottom: 10px;
+    padding: 13px 14px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 15px;
+    transition: border-color 0.15s ease, transform 0.1s ease;
+}
+
+.hist-row:active {
+    transform: scale(0.99);
+}
+
+.hist-row.current {
+    border-color: rgba(255, 138, 31, 0.55);
+    box-shadow: none;
+}
+
+.hist-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+}
+
+.hist-month {
+    font-size: 14px;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+}
+
+.hist-badge {
+    flex-shrink: 0;
+    padding: 0;
+    color: var(--accent);
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.06em;
+    background: transparent;
+    border-radius: 0;
+}
+
+.hist-body {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+    margin-top: 10px;
+    padding-top: 10px;
+    border-top: 1px solid var(--border);
+}
+
+.hist-kv {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+}
+
+.hist-k {
+    color: var(--muted);
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.08em;
+}
+
+.hist-v {
+    font-size: 17px;
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+    overflow-wrap: anywhere;
+}
+
+.hist-v.accent {
+    color: var(--positive);
+}
+
+.hist-v.accent.negative {
+    color: var(--negative);
+}
+
+.hist-meta {
+    margin-top: 9px;
+    color: var(--muted);
+    font-size: 12px;
+}
+
+/* Settings hub and separate settings windows. */
+.settings-list {
+    display: flex;
+    flex-direction: column;
+    margin-top: 10px;
+}
+
+.settings-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    width: 100%;
+    min-height: 60px;
+    padding: 12px 4px 12px 2px;
+    color: var(--text);
+    text-align: left;
+    background: transparent;
+    border: none;
+    border-bottom: 1px solid var(--border-soft);
+    border-radius: 0;
+    transition: color 0.15s ease, transform 0.1s ease;
+}
+
+.settings-row:active {
+    transform: scale(0.992);
+    color: var(--accent);
+}
+
+.settings-row-text {
+    display: flex;
+    flex: 1 1 auto;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+}
+
+.settings-row-title {
+    font-size: 15px;
+    font-weight: 600;
+}
+
+.settings-row-desc {
+    color: var(--muted);
+    font-size: 12px;
+    line-height: 1.35;
+}
+
+.settings-row-chevron {
+    flex-shrink: 0;
+    color: var(--faint);
+}
+
+.preset-list {
+    display: flex;
+    flex-direction: column;
+    margin: 10px 0 14px;
+}
+
+.preset-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    width: 100%;
+    min-height: 52px;
+    padding: 11px 4px;
+    color: var(--text);
+    font-size: 15px;
+    font-weight: 600;
+    text-align: left;
+    background: transparent;
+    border: none;
+    border-radius: 0;
+    transition: color 0.15s ease, transform 0.1s ease;
+}
+
+.preset-row:active {
+    transform: scale(0.992);
+}
+
+.preset-row.active {
+    color: var(--accent);
+    background: transparent;
+    border: none;
+}
+
+.preset-name {
+    min-width: 0;
+}
+
+.preset-check {
+    flex-shrink: 0;
+    color: var(--accent);
+    font-size: 17px;
+    font-weight: 700;
+}
+
+/* Other payments window. */
+.payments-toolbar {
+    display: flex;
+    align-items: center;
+    justify-content: flex-start;
+    margin: 0 0 6px;
+}
+
+.payment-add-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 44px;
+    height: 44px;
+    padding: 0;
+    color: var(--accent);
+    background: transparent;
+    border: none;
+    border-radius: 0;
+    transition: color 0.15s ease, transform 0.1s ease;
+}
+
+.payment-add-btn:active {
+    transform: scale(0.94);
+    color: var(--accent-strong);
+}
+
+.payments-sep {
+    height: 1px;
+    margin: 2px 0 8px;
+    background: var(--border);
+}
+
+.payments-empty {
+    margin: 14px 0;
+}
+
+.payment-list {
+    display: flex;
+    flex-direction: column;
+}
+
+.payment-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 0;
+    border-bottom: 1px solid var(--border-soft);
+}
+
+.payment-text {
+    display: flex;
+    flex: 1 1 auto;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+}
+
+.payment-title {
+    color: var(--text);
+    font-size: 15px;
+    font-weight: 600;
+    overflow-wrap: anywhere;
+}
+
+.payment-amount {
+    font-size: 14px;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    overflow-wrap: anywhere;
+}
+
+.payment-icon,
+.payment-check {
+    display: inline-flex;
+    flex-shrink: 0;
+    align-items: center;
+    justify-content: center;
+    width: 40px;
+    height: 44px;
+    padding: 0;
+    background: transparent;
+    border: none;
+    border-radius: 0;
+    transition: color 0.15s ease, transform 0.1s ease;
+}
+
+.payment-icon {
+    color: var(--muted);
+}
+
+.payment-icon:active {
+    transform: scale(0.94);
+    color: var(--accent);
+}
+
+.payment-trash:active {
+    color: var(--negative);
+}
+
+.payment-check.off {
+    color: var(--faint);
+}
+
+.payment-check.on {
+    color: var(--accent);
+}
+
+.payment-check:active {
+    transform: scale(0.94);
+}
+
+.payment-row.disabled .payment-title,
+.payment-row.disabled .payment-amount {
+    opacity: 0.5;
+}
+
+.confirm-text {
+    margin: 8px 0 4px;
+    color: var(--text);
+    font-size: 16px;
+    line-height: 1.5;
+}
+
+/* Payment editor. */
+.freq-list {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 2px 10px;
+    margin-bottom: 12px;
+}
+
+.freq-option {
+    min-height: 44px;
+    padding: 10px 6px;
+    color: var(--text);
+    font-size: 14px;
+    font-weight: 600;
+    text-align: center;
+    background: transparent;
+    border: none;
+    border-radius: 0;
+    transition: color 0.15s ease;
+}
+
+.freq-option.active {
+    color: var(--accent);
+    box-shadow: inset 0 -2px 0 0 var(--accent);
+}
+
+.custom-cal {
+    margin: 2px 0 10px;
+}
+
+.tax-pick-list {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0 18px;
+    margin: 0 0 8px;
+}
+
+.tax-pick-list .check-row {
+    min-height: 42px;
+    font-size: 14px;
+}
+
+/* Monthly timesheet and custom calendar. */
+.ts-weekdays {
+    display: grid;
+    grid-template-columns: repeat(7, minmax(0, 1fr));
+    gap: 4px;
+    margin: 8px 0 6px;
+    color: var(--muted);
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.08em;
+    text-align: center;
+    text-transform: uppercase;
+}
+
+.ts-grid {
+    display: grid;
+    grid-template-columns: repeat(7, minmax(0, 1fr));
+    gap: 4px;
+}
+
+.ts-blank {
+    min-height: 56px;
+}
+
+.ts-cell {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 1px;
+    min-height: 56px;
+    padding: 3px 0;
+    background: transparent;
+    border: none;
+    border-radius: 0;
+    transition: color 0.15s ease, transform 0.1s ease;
+}
+
+.ts-cell:active {
+    transform: scale(0.94);
+}
+
+.ts-cell.working {
+    color: var(--accent);
+}
+
+.ts-cell.weekend {
+    color: var(--muted);
+}
+
+.ts-day {
+    font-size: 15px;
+    font-weight: 700;
+    line-height: 1.1;
+}
+
+.ts-hours {
+    min-height: 11px;
+    font-size: 10px;
+    font-weight: 600;
+    line-height: 1.1;
+    white-space: nowrap;
+}
+
+.ts-ot {
+    font-size: 10px;
+    font-weight: 700;
+    line-height: 1.1;
+    white-space: nowrap;
+}
+
+.ts-summary {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    margin-top: 12px;
+    padding-top: 10px;
+    border-top: 1px solid var(--border);
+    color: var(--muted);
+    font-size: 13px;
+}
+
+.ts-summary div {
+    display: flex;
+    justify-content: space-between;
+    gap: 12px;
+}
+
+.ts-summary span:last-child {
+    color: var(--text);
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+}
+
+.cal-pick {
+    min-height: 40px;
+    padding: 0;
+    color: var(--text);
+    font-size: 13px;
+    font-weight: 600;
+    background: transparent;
+    border: none;
+    border-radius: 0;
+    transition: color 0.15s ease;
+}
+
+.cal-pick.active {
+    color: var(--accent);
+    box-shadow: inset 0 -2px 0 0 var(--accent);
+}
+
+@keyframes overlay-in {
+    from { opacity: 0; }
+    to { opacity: 1; }
+}
+
+@keyframes modal-in {
+    from {
+        opacity: 0;
+        transform: translateY(16px) scale(0.985);
+    }
+    to {
+        opacity: 1;
+        transform: translateY(0) scale(1);
+    }
+}
+
+@media (min-width: 600px) {
+    .overlay {
+        align-items: center;
+        padding: 76px 20px 20px;
+    }
+
+    .modal {
+        max-height: calc(100vh - var(--header-h) - 96px);
+        max-height: calc(100dvh - var(--header-h) - 96px);
+    }
+}
+
+@media (orientation: landscape) and (min-width: 640px) {
+    .app {
+        max-width: 960px;
+    }
+
+    .workspace {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+        align-items: start;
+        gap: 20px;
+    }
+
+    .stats {
+        margin-top: 16px;
+    }
+
+}
+
+@media (max-width: 360px) {
+    .app {
+        padding-right: 12px;
+        padding-left: 12px;
+    }
+
+    .header {
+        margin-right: -12px;
+        margin-left: -12px;
+    }
+
+    .modal-header {
+        padding-right: 12px;
+        padding-left: 16px;
+    }
+
+    .modal-body {
+        padding-right: 16px;
+        padding-left: 16px;
+    }
+
+    .modal-actions {
+        padding-right: 16px;
+        padding-left: 16px;
+    }
+
+    .title {
+        font-size: 13px;
+        letter-spacing: 0.12em;
+    }
+
+    .overtime-pair,
+    .overtime-pair-labels {
+        gap: 4px;
+    }
+
+    .overtime-hours {
+        padding: 3px 5px 3px 7px;
+    }
+
+    .overtime-rate,
+    .overtime-rate.editing {
+        padding: 2px 2px;
+    }
+
+    .overtime-chips .chip {
+        padding-right: 8px;
+        padding-left: 8px;
+    }
+
+    .field.small .field-prefix {
+        flex-basis: 78px;
+        font-size: 13px;
+    }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    *,
+    *::before,
+    *::after {
+        scroll-behavior: auto !important;
+        animation-duration: 0.01ms !important;
+        transition-duration: 0.01ms !important;
+    }
+}
+
+@supports (font-size: 1cqw) {
+    .overtime-rate-value.custom,
+    .overtime-rate.editing input.custom {
+        /* Scale the fitted coefficient font to 75%; keep the 7px legibility floor for very long custom values. */
+        font-size: clamp(7px, calc(100cqw * var(--rate-inv, 0.4)), 14.625px);
+    }
+}
+
+@media (max-width: 383px) {
+    .overtime-rate-value:not(.custom) {
+        font-size: 12.375px;
+    }
+}
+
+@media (max-width: 335px) {
+    .overtime-rate-value:not(.custom) {
+        font-size: 10.125px;
+    }
+}

@@ -1,0 +1,10 @@
+[application]
+name = "salary-calc"
+
+[web.app]
+title = "Salary/collector"
+
+[bundle]
+identifier = "io.github.lonetech13.salarycollector"
+publisher = "Salary/collector"
+icon = ["assets/icon.png"]

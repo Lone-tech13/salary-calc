@@ -1,0 +1,11 @@
+{
+  "name": "Salary/collector",
+  "short_name": "Salary/collector",
+  "start_url": ".",
+  "display": "standalone",
+  "background_color": "#0B0B0D",
+  "theme_color": "#0B0B0D",
+  "icons": [
+    { "src": "icon.png", "sizes": "1024x1024", "type": "image/png", "purpose": "any" }
+  ]
+}

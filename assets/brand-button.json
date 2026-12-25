@@ -1,0 +1,47 @@
+{
+  "canvas": 34,
+  "tile": {
+    "size": 34,
+    "chamfer": 8,
+    "inset": 0.5,
+    "fill": "#0a0a0c",
+    "border": "#363637",
+    "borderWidth": 1
+  },
+  "accent": {
+    "x": 0,
+    "y": 0,
+    "width": 13,
+    "height": 2,
+    "fill": "#ff8a1f"
+  },
+  "glyph": {
+    "x": 8,
+    "y": 8,
+    "size": 18,
+    "viewBox": 24,
+    "stroke": "#f1f1f3",
+    "strokeWidth": 1.5,
+    "lineCap": "square",
+    "lineJoin": "miter",
+    "outline": [
+      [5, 4],
+      [19, 4],
+      [19, 20],
+      [15.5, 18],
+      [12, 20],
+      [8.5, 18],
+      [5, 20],
+      [5, 4]
+    ],
+    "lines": [
+      [[8.5, 8], [15.5, 8]],
+      [[8.5, 11.5], [15.5, 11.5]],
+      [[8.5, 15], [12.7, 15]]
+    ]
+  },
+  "adaptive": {
+    "viewport": 108,
+    "tileSize": 60
+  }
+}
