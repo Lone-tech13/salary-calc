@@ -77,15 +77,6 @@ fn frame_points(spec: &BrandSpec) -> Vec<(f64, f64)> {
     ]
 }
 
-fn mapped(points: &[[f64; 2]], spec: &BrandSpec) -> Vec<(f64, f64)> {
-    let glyph = &spec.glyph;
-    let scale = glyph.size / glyph.view_box;
-    points
-        .iter()
-        .map(|[x, y]| (glyph.x + x * scale, glyph.y + y * scale))
-        .collect()
-}
-
 fn points_attr(points: &[(f64, f64)]) -> String {
     points
         .iter()
@@ -94,18 +85,35 @@ fn points_attr(points: &[(f64, f64)]) -> String {
         .join(" ")
 }
 
+fn source_points_attr(points: &[[f64; 2]]) -> String {
+    let points = points.iter().map(|&[x, y]| (x, y)).collect::<Vec<_>>();
+    points_attr(&points)
+}
+
+fn glyph_placement(spec: &BrandSpec) -> String {
+    format!(
+        "translate({} {}) scale({:.6})",
+        spec.glyph.x,
+        spec.glyph.y,
+        spec.glyph.size / spec.glyph.view_box
+    )
+}
+
 /// Full 34-unit HUD tile used by the history button.  The same JSON feeds the
 /// Android VectorDrawable and every raster fallback icon.
 #[component]
 pub fn BrandButtonArtwork(#[props(default)] active: bool) -> Element {
     let spec = spec();
     let frame = points_attr(&frame_points(spec));
-    let outline = points_attr(&mapped(&spec.glyph.outline, spec));
+    // The glyph polylines stay in their source 24-unit viewBox.  The <g>
+    // transform below is the only place that applies x/y/size; pre-mapping
+    // these points as well would shrink and offset the receipt in the button.
+    let outline = source_points_attr(&spec.glyph.outline);
     let lines = spec
         .glyph
         .lines
         .iter()
-        .map(|line| points_attr(&mapped(line, spec)))
+        .map(|line| source_points_attr(line))
         .collect::<Vec<_>>();
 
     let (tile_fill, tile_border, glyph_stroke): (&str, &str, &str) = if active {
@@ -113,12 +121,7 @@ pub fn BrandButtonArtwork(#[props(default)] active: bool) -> Element {
     } else {
         (&spec.tile.fill, &spec.tile.border, &spec.glyph.stroke)
     };
-    let glyph_transform = format!(
-        "translate({} {}) scale({:.6})",
-        spec.glyph.x,
-        spec.glyph.y,
-        spec.glyph.size / spec.glyph.view_box
-    );
+    let glyph_transform = glyph_placement(spec);
     let view_box = format!("0 0 {} {}", spec.canvas, spec.canvas);
     let canvas = format!("{}", spec.canvas);
 
@@ -196,6 +199,16 @@ mod tests {
         assert!(vector.contains("android:fillColor=\"#FF8A1F\""));
         assert!(vector.contains("android:strokeColor=\"#F1F1F3\""));
         assert!(vector.contains("android:scaleX=\"1.7647\""));
+        // Glyph paths stay in the 24-unit source viewBox; the single inner
+        // group maps them into the tile. Pre-mapped path data here would be
+        // transformed twice and make the launcher receipt too small/off-centre.
+        assert!(vector.contains(
+            "android:pathData=\"M5,4 L19,4 L19,20 L15.5,18 L12,20 L8.5,18 L5,20 L5,4\""
+        ));
+        assert!(vector.contains("android:translateX=\"8\" android:translateY=\"8\""));
+        assert!(vector.contains("android:scaleX=\"0.75\" android:scaleY=\"0.75\""));
+        assert!(!vector.contains("android:pathData=\"M11.75,11"));
+        assert_eq!(vector.matches("<group ").count(), 2);
     }
 
     #[test]
@@ -205,5 +218,30 @@ mod tests {
         assert!(source.contains("BrandButtonArtwork { active: open == ActiveWindow::History }"));
         assert!(css.contains(".header > .icon-btn svg.brand-tile"));
         assert!(css.contains("width: 34px;"));
+    }
+
+    #[test]
+    fn glyph_geometry_uses_source_points_and_one_placement() {
+        let spec = spec();
+        assert_eq!(
+            source_points_attr(&spec.glyph.outline),
+            "5.0000,4.0000 19.0000,4.0000 19.0000,20.0000 15.5000,18.0000 12.0000,20.0000 8.5000,18.0000 5.0000,20.0000 5.0000,4.0000"
+        );
+        let lines = spec
+            .glyph
+            .lines
+            .iter()
+            .map(|line| source_points_attr(line))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            lines,
+            [
+                "8.5000,8.0000 15.5000,8.0000",
+                "8.5000,11.5000 15.5000,11.5000",
+                "8.5000,15.0000 12.7000,15.0000",
+            ]
+        );
+        // The source points above must receive this placement exactly once.
+        assert_eq!(glyph_placement(spec), "translate(8 8) scale(0.750000)");
     }
 }

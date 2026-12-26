@@ -150,8 +150,11 @@ def render_vector(spec: dict) -> str:
         f"h{number(accent['width'])} v{number(accent['height'])} "
         f"h-{number(accent['width'])} Z"
     )
-    glyph_outline = vector_path(mapped(glyph["outline"], spec), close=False)
-    lines = [vector_path(mapped(line, spec), close=False) for line in glyph["lines"]]
+    # Keep glyph paths in their source 24-unit viewBox.  The nested group below
+    # is the single place that applies x/y/size; pre-mapping these points here
+    # would apply the same placement twice and shrink and offset the receipt.
+    glyph_outline = vector_path(glyph["outline"], close=False)
+    lines = [vector_path(line, close=False) for line in glyph["lines"]]
 
     indent = "    "
     parts = [

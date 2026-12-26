@@ -19,23 +19,23 @@
         <group android:translateX="8" android:translateY="8"
             android:scaleX="0.75" android:scaleY="0.75">
             <path
-                android:pathData="M11.75,11 L22.25,11 L22.25,23 L19.625,21.5 L17,23 L14.375,21.5 L11.75,23 L11.75,11"
+                android:pathData="M5,4 L19,4 L19,20 L15.5,18 L12,20 L8.5,18 L5,20 L5,4"
                 android:strokeColor="#F1F1F3"
                 android:strokeWidth="1.5"
                 android:strokeLineCap="square"
                 android:strokeLineJoin="miter" />
             <path
-                android:pathData="M14.375,14 L19.625,14"
+                android:pathData="M8.5,8 L15.5,8"
                 android:strokeColor="#F1F1F3"
                 android:strokeWidth="1.5"
                 android:strokeLineCap="square" />
             <path
-                android:pathData="M14.375,16.625 L19.625,16.625"
+                android:pathData="M8.5,11.5 L15.5,11.5"
                 android:strokeColor="#F1F1F3"
                 android:strokeWidth="1.5"
                 android:strokeLineCap="square" />
             <path
-                android:pathData="M14.375,19.25 L17.525,19.25"
+                android:pathData="M8.5,15 L12.7,15"
                 android:strokeColor="#F1F1F3"
                 android:strokeWidth="1.5"
                 android:strokeLineCap="square" />
