@@ -12,6 +12,7 @@ import importlib.util
 import re
 import unittest
 import xml.etree.ElementTree as ET
+from io import BytesIO
 from pathlib import Path
 
 from PIL import Image
@@ -108,6 +109,25 @@ class RasterGlyphGeometryTest(unittest.TestCase):
         ys = [y for _, y in white]
         self.assertAlmostEqual((min(xs) + max(xs)) / 2, width / 2, delta=1.0)
         self.assertAlmostEqual((min(ys) + max(ys)) / 2, height / 2, delta=1.0)
+
+
+class GeneratedAssetCheckTest(unittest.TestCase):
+    def test_check_compares_png_pixels_not_compressor_bytes(self):
+        generator = load_generator()
+        image = generator.render_button(48, generator.load_spec())
+        optimized = generator.render_png(image)
+        other_encoder_settings = BytesIO()
+        image.save(other_encoder_settings, format="PNG", compress_level=1)
+        reencoded = other_encoder_settings.getvalue()
+
+        self.assertNotEqual(optimized, reencoded, "test needs differently encoded PNG bytes")
+        self.assertTrue(generator.generated_asset_matches(reencoded, optimized))
+
+        changed = image.copy()
+        changed.putpixel((0, 0), (255, 0, 0))
+        changed_bytes = generator.render_png(changed)
+        self.assertFalse(generator.generated_asset_matches(changed_bytes, optimized))
+        self.assertFalse(generator.generated_asset_matches(b"not a png", optimized))
 
 
 if __name__ == "__main__":

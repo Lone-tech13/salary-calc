@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from io import BytesIO
 from pathlib import Path
 
 from PIL import Image, ImageDraw
@@ -23,6 +24,7 @@ from PIL import Image, ImageDraw
 ROOT = Path(__file__).resolve().parent.parent
 SPEC_PATH = ROOT / "assets" / "brand-button.json"
 VECTOR_PATH = ROOT / "android" / "res" / "drawable" / "ic_launcher_foreground.xml"
+PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 
 
 def load_spec() -> dict:
@@ -210,10 +212,31 @@ def generated_files(spec: dict) -> dict[Path, bytes]:
 
 
 def render_png(image: Image.Image) -> bytes:
-    from io import BytesIO
     buffer = BytesIO()
     image.save(buffer, format="PNG", optimize=True)
     return buffer.getvalue()
+
+
+def generated_asset_matches(existing: bytes, expected: bytes) -> bool:
+    """Compare committed assets semantically across Pillow versions.
+
+    PNG compression is not contractual: different Pillow/zlib builds can emit
+    different bytes for identical pixels.  Raster assets are therefore compared
+    after decoding; text/vector assets still require exact bytes.
+    """
+    if not expected.startswith(PNG_SIGNATURE):
+        return existing == expected
+    if not existing.startswith(PNG_SIGNATURE):
+        return False
+    try:
+        with Image.open(BytesIO(existing)) as actual, Image.open(BytesIO(expected)) as wanted:
+            return (
+                actual.mode == wanted.mode
+                and actual.size == wanted.size
+                and actual.tobytes() == wanted.tobytes()
+            )
+    except (OSError, ValueError, SyntaxError):
+        return False
 
 
 def main() -> int:
@@ -225,7 +248,7 @@ def main() -> int:
     for target, data in generated_files(spec).items():
         relative = target.relative_to(ROOT)
         if args.check:
-            if not target.exists() or target.read_bytes() != data:
+            if not target.exists() or not generated_asset_matches(target.read_bytes(), data):
                 stale.append(str(relative))
         else:
             target.parent.mkdir(parents=True, exist_ok=True)
