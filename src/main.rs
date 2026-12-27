@@ -283,6 +283,12 @@ fn reset_to_manual_gross(
 
 const MONTHLY_NORM_ERROR: &str = "Enter a monthly norm from 0.01 to 744 hours.";
 
+/// Snapshot of the month on screen. A month with no saved entry yet is shown
+/// with the same new-month defaults used by the calculation engine.
+fn displayed_month(state: &AppState) -> MonthData {
+    state.current_ref().cloned().unwrap_or_else(MonthData::new_month)
+}
+
 /// Persist the selected regular-hours basis for the month on screen.
 fn select_hours_basis(state: &mut AppState, basis: HoursBasis) {
     state.current_mut().hours_basis = basis;
@@ -305,6 +311,14 @@ fn save_monthly_norm(state: &mut AppState, text: &str) -> Result<(), &'static st
 fn reset_monthly_norm_for_current_year(state: &mut AppState) {
     let year = state.current_year;
     state.average_norms.remove(&year);
+}
+
+fn reset_norm_aria_label(year: i32, basis: HoursBasis) -> String {
+    let kept = match basis {
+        HoursBasis::Average => "average hours",
+        HoursBasis::Actual => "actual month hours",
+    };
+    format!("Reset norm for {year} to automatic and keep {kept} selected")
 }
 
 fn clear_norm_editor(
@@ -357,10 +371,7 @@ fn App() -> Element {
     let mut day_editor = use_signal(|| None::<DayDraft>);
 
     let s = state();
-    let current = s
-        .current_ref()
-        .cloned()
-        .unwrap_or_else(MonthData::new_default);
+    let current = displayed_month(&s);
     let stats = calc::compute(&s);
     let average_norm = calc::resolve_average_norm(
         s.current_year,
@@ -1134,7 +1145,7 @@ fn App() -> Element {
                                 button {
                                     r#type: "button",
                                     class: "norm-tool-btn reset",
-                                    aria_label: "Reset norm for {s.current_year} to automatic and keep average hours selected",
+                                    aria_label: "{reset_norm_aria_label(s.current_year, hours_basis)}",
                                     onclick: move |_| {
                                         reset_monthly_norm_for_current_year(&mut state.write());
                                         clear_norm_editor(edit_norm, norm_draft, norm_error);
@@ -2189,6 +2200,47 @@ mod tests {
         state.current_mut().hours_basis = HoursBasis::Actual;
         reset_monthly_norm_for_current_year(&mut state);
         assert_eq!(state.current_ref().unwrap().hours_basis, HoursBasis::Actual);
+    }
+
+    #[test]
+    fn unsaved_month_display_uses_the_same_average_basis_as_the_calculation() {
+        let mut state = AppState::default();
+        state.current_year = 2026;
+        state.current_month = Month::December;
+        assert!(state.current_ref().is_none());
+
+        let displayed = displayed_month(&state);
+        let stats = calc::compute(&state);
+        let norm = calc::resolve_average_norm(
+            state.current_year,
+            &state.months,
+            &state.schedule,
+            &state.average_norms,
+        );
+        assert_eq!(displayed.hours_basis, HoursBasis::Average);
+        assert_eq!(stats.working_hours, norm.monthly_hours);
+        assert_eq!(stats.working_hours, 169.33);
+        assert_eq!(stats.actual_working_hours, 176.0);
+
+        // The display snapshot remains unsaved, while an explicit choice is
+        // persisted and becomes the basis shown on the next render.
+        assert!(state.current_ref().is_none());
+        select_hours_basis(&mut state, HoursBasis::Actual);
+        assert_eq!(displayed_month(&state).hours_basis, HoursBasis::Actual);
+        select_hours_basis(&mut state, HoursBasis::Average);
+        assert_eq!(displayed_month(&state).hours_basis, HoursBasis::Average);
+    }
+
+    #[test]
+    fn reset_norm_label_matches_the_basis_that_remains_selected() {
+        assert_eq!(
+            reset_norm_aria_label(2031, HoursBasis::Average),
+            "Reset norm for 2031 to automatic and keep average hours selected",
+        );
+        assert_eq!(
+            reset_norm_aria_label(2031, HoursBasis::Actual),
+            "Reset norm for 2031 to automatic and keep actual month hours selected",
+        );
     }
 
     #[test]
