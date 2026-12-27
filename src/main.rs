@@ -107,6 +107,7 @@ enum ActiveWindow {
     Presets,
     Timesheet,
     OtherPayments,
+    HoursMode,
 }
 
 impl ActiveWindow {
@@ -280,6 +281,56 @@ fn reset_to_manual_gross(
     hourly_baseline.set(None);
 }
 
+const MONTHLY_NORM_ERROR: &str = "Enter a monthly norm from 0.01 to 744 hours.";
+
+/// Persist the selected regular-hours basis for the month on screen.
+fn select_hours_basis(state: &mut AppState, basis: HoursBasis) {
+    state.current_mut().hours_basis = basis;
+}
+
+/// Validate and save a manual norm for the displayed year. Applying a norm is
+/// an explicit choice of the average-hours basis for the displayed month.
+fn save_monthly_norm(state: &mut AppState, text: &str) -> Result<(), &'static str> {
+    let Some(hours) = calc::parse_monthly_norm(text) else {
+        return Err(MONTHLY_NORM_ERROR);
+    };
+    let year = state.current_year;
+    state.average_norms.insert(year, hours);
+    state.current_mut().hours_basis = HoursBasis::Average;
+    Ok(())
+}
+
+/// Remove the manual correction for the displayed year without changing the
+/// displayed month's selected basis.
+fn reset_monthly_norm_for_current_year(state: &mut AppState) {
+    let year = state.current_year;
+    state.average_norms.remove(&year);
+}
+
+fn clear_norm_editor(
+    mut edit_norm: Signal<bool>,
+    mut norm_draft: Signal<String>,
+    mut norm_error: Signal<Option<String>>,
+) {
+    edit_norm.set(false);
+    norm_draft.set(String::new());
+    norm_error.set(None);
+}
+
+fn finish_monthly_norm_edit(
+    edit_norm: Signal<bool>,
+    norm_draft: Signal<String>,
+    mut norm_error: Signal<Option<String>>,
+    mut state: Signal<AppState>,
+) {
+    let draft = norm_draft();
+    if let Err(message) = save_monthly_norm(&mut state.write(), &draft) {
+        norm_error.set(Some(message.to_string()));
+        return;
+    }
+    clear_norm_editor(edit_norm, norm_draft, norm_error);
+}
+
 #[component]
 fn App() -> Element {
     let mut state = use_signal(storage::load);
@@ -293,6 +344,9 @@ fn App() -> Element {
     let mut edit_hourly = use_signal(|| false);
     let mut hourly_draft = use_signal(String::new);
     let mut hourly_baseline = use_signal(|| None::<f64>);
+    let mut edit_norm = use_signal(|| false);
+    let mut norm_draft = use_signal(String::new);
+    let mut norm_error = use_signal(|| Option::<String>::None);
     let mut overtime_draft = use_signal(|| None::<String>);
     // Snapshot of the month timesheet taken when OVERTIME HOURS receives focus.
     // Every keystroke re-applies the manual value to this snapshot, so intermediate
@@ -308,6 +362,13 @@ fn App() -> Element {
         .cloned()
         .unwrap_or_else(MonthData::new_default);
     let stats = calc::compute(&s);
+    let average_norm = calc::resolve_average_norm(
+        s.current_year,
+        &s.months,
+        &s.schedule,
+        &s.average_norms,
+    );
+    let hours_basis = current.hours_basis;
     let rate = current.overtime_preset.value(current.overtime_custom);
     let rate_label = format!("{rate}×");
     // Presets use the responsive CSS clamp directly. Custom labels receive
@@ -353,6 +414,30 @@ fn App() -> Element {
     } else {
         "—".to_string()
     };
+    let hours_value = fmt_hours(stats.working_hours);
+    let actual_hours_value = fmt_hours(stats.actual_working_hours);
+    let average_hours_value = fmt_hours(average_norm.monthly_hours);
+    let hours_aria_label = match hours_basis {
+        HoursBasis::Average => format!(
+            "Working hours: average monthly norm, {hours_value} hours. Change hours basis"
+        ),
+        HoursBasis::Actual => format!(
+            "Working hours: actual month hours, {hours_value} hours. Change hours basis"
+        ),
+    };
+    let hours_month_label = format!("{} {}", s.current_month.name_en_upper(), s.current_year);
+    let average_source_label = match average_norm.source {
+        calc::AverageNormSource::Auto => format!(
+            "AUTO · {} h planned for {} ÷ 12",
+            fmt_hours(average_norm.annual_hours),
+            s.current_year
+        ),
+        calc::AverageNormSource::Custom => {
+            format!("CUSTOM · manual norm fixed for {}", s.current_year)
+        }
+    };
+    let norm_is_custom = average_norm.source == calc::AverageNormSource::Custom;
+    let average_source_class = if norm_is_custom { "custom" } else { "auto" };
     let payments_tax_percent = if stats.payments_tax > 0.0 && stats.payments_taxable_gross > 0.0 {
         Some(calc::fmt_percent(stats.payments_tax / stats.payments_taxable_gross))
     } else {
@@ -781,7 +866,27 @@ fn App() -> Element {
                                 }
                             }
                             StatRow { k: "Working days", v: format!("{}", stats.working_days) }
-                            StatRow { k: "Working hours", v: format!("{} h", fmt_hours(stats.working_hours)) }
+                            button {
+                                r#type: "button",
+                                class: if open == ActiveWindow::HoursMode { "stat-row hours-mode-btn active" } else { "stat-row hours-mode-btn" },
+                                aria_label: "{hours_aria_label}",
+                                aria_haspopup: "dialog",
+                                aria_expanded: if open == ActiveWindow::HoursMode { "true" } else { "false" },
+                                onclick: move |_| {
+                                    clear_norm_editor(edit_norm, norm_draft, norm_error);
+                                    toggle_simple(active, ActiveWindow::HoursMode);
+                                },
+                                span { class: "k",
+                                    "Working hours"
+                                    if hours_basis == HoursBasis::Average {
+                                        span { class: "hours-basis-tag", "AVG" }
+                                    }
+                                }
+                                span { class: "v",
+                                    "{hours_value} h"
+                                    span { class: "hours-mode-caret", aria_hidden: "true", "▾" }
+                                }
+                            }
                             div { class: "stat-row",
                                 span { class: "k", "OVERTIME" }
                                 span { class: "v",
@@ -909,6 +1014,164 @@ fn App() -> Element {
                         },
                         span { "RESET TO DEFAULTS" } span { "↺" }
                     }
+                }
+            }
+        }
+
+        if open == ActiveWindow::HoursMode {
+            Modal {
+                title: "Working hours",
+                on_close: move |_| {
+                    clear_norm_editor(edit_norm, norm_draft, norm_error);
+                    active.set(ActiveWindow::None);
+                },
+                on_apply: move |_| {},
+
+                div { class: "hours-month",
+                    span { class: "hours-month-label", "REGULAR HOURS BASIS" }
+                    span { class: "hours-month-value", "{hours_month_label}" }
+                }
+                p { class: "hint hours-intro",
+                    "Choose which regular hours count toward the hourly rate and hour totals. Overtime always stays actual."
+                }
+
+                div { class: "hours-options",
+                    button {
+                        r#type: "button",
+                        class: if hours_basis == HoursBasis::Average { "hours-option active" } else { "hours-option" },
+                        aria_pressed: if hours_basis == HoursBasis::Average { "true" } else { "false" },
+                        aria_label: format!("Average monthly hours, {average_hours_value} hours per month, {average_source_label}"),
+                        onclick: move |_| {
+                            select_hours_basis(&mut state.write(), HoursBasis::Average);
+                            clear_norm_editor(edit_norm, norm_draft, norm_error);
+                            active.set(ActiveWindow::None);
+                        },
+                        span { class: "hours-option-head",
+                            span { class: "hours-option-title", "Average monthly hours" }
+                            span { class: if hours_basis == HoursBasis::Average { "hours-option-mark on" } else { "hours-option-mark" },
+                                aria_hidden: "true",
+                                if hours_basis == HoursBasis::Average { "✓" }
+                            }
+                        }
+                        span { class: "hours-option-value",
+                            "{average_hours_value}" span { class: "unit", "h / month" }
+                        }
+                        span { class: "hours-option-note",
+                            "Regular hours only. Timesheet edits and overtime are excluded."
+                        }
+                        span { class: "hours-option-source {average_source_class}", "{average_source_label}" }
+                    }
+                    if average_norm.monthly_hours <= 0.0 {
+                        div { class: "hours-norm-warning", role: "note",
+                            "No scheduled regular hours. Set a norm or use actual month hours."
+                        }
+                    }
+
+                    if edit_norm() {
+                        div { class: "norm-editor", role: "group", aria_label: "Manual monthly norm for {s.current_year}",
+                            div { class: "hint norm-editor-hint",
+                                "Manual average norm for {s.current_year}. Use hours from 0.01 to 744; the value is saved to hundredths."
+                            }
+                            div { class: "field small norm-field",
+                                span { class: "field-prefix", "Hours / month" }
+                                input {
+                                    r#type: "text",
+                                    inputmode: "decimal",
+                                    placeholder: "168",
+                                    maxlength: "8",
+                                    aria_label: "Average monthly norm for {s.current_year}, hours",
+                                    value: "{norm_draft()}",
+                                    autofocus: true,
+                                    oninput: move |e| {
+                                        norm_error.set(None);
+                                        norm_draft.set(sanitize(e.value()));
+                                    },
+                                    onkeydown: move |event| match event.key() {
+                                        Key::Enter => finish_monthly_norm_edit(edit_norm, norm_draft, norm_error, state),
+                                        Key::Escape => clear_norm_editor(edit_norm, norm_draft, norm_error),
+                                        _ => {}
+                                    },
+                                }
+                                span { class: "unit", "h" }
+                            }
+                            if let Some(message) = norm_error() {
+                                div { class: "norm-error", role: "alert", "{message}" }
+                            }
+                            div { class: "norm-actions",
+                                button {
+                                    r#type: "button",
+                                    class: "btn btn-primary norm-save",
+                                    onclick: move |_| finish_monthly_norm_edit(edit_norm, norm_draft, norm_error, state),
+                                    "Save"
+                                }
+                                button {
+                                    r#type: "button",
+                                    class: "btn btn-secondary norm-cancel",
+                                    onclick: move |_| clear_norm_editor(edit_norm, norm_draft, norm_error),
+                                    "Cancel"
+                                }
+                            }
+                        }
+                    } else {
+                        div { class: "norm-tools",
+                            button {
+                                r#type: "button",
+                                class: "norm-tool-btn",
+                                aria_label: "Edit manual average norm for {s.current_year}",
+                                onclick: move |_| {
+                                    let initial = if average_norm.monthly_hours > 0.0 {
+                                        fmt_hours(average_norm.monthly_hours)
+                                    } else {
+                                        String::new()
+                                    };
+                                    norm_draft.set(initial);
+                                    norm_error.set(None);
+                                    edit_norm.set(true);
+                                },
+                                "Edit norm"
+                            }
+                            if norm_is_custom {
+                                button {
+                                    r#type: "button",
+                                    class: "norm-tool-btn reset",
+                                    aria_label: "Reset norm for {s.current_year} to automatic and keep average hours selected",
+                                    onclick: move |_| {
+                                        reset_monthly_norm_for_current_year(&mut state.write());
+                                        clear_norm_editor(edit_norm, norm_draft, norm_error);
+                                    },
+                                    "Reset to auto"
+                                }
+                            }
+                        }
+                    }
+
+                    button {
+                        r#type: "button",
+                        class: if hours_basis == HoursBasis::Actual { "hours-option active" } else { "hours-option" },
+                        aria_pressed: if hours_basis == HoursBasis::Actual { "true" } else { "false" },
+                        aria_label: format!("Actual month hours, {actual_hours_value} hours from the {} timesheet", s.current_month.name_en()),
+                        onclick: move |_| {
+                            select_hours_basis(&mut state.write(), HoursBasis::Actual);
+                            clear_norm_editor(edit_norm, norm_draft, norm_error);
+                            active.set(ActiveWindow::None);
+                        },
+                        span { class: "hours-option-head",
+                            span { class: "hours-option-title", "Actual month hours" }
+                            span { class: if hours_basis == HoursBasis::Actual { "hours-option-mark on" } else { "hours-option-mark" },
+                                aria_hidden: "true",
+                                if hours_basis == HoursBasis::Actual { "✓" }
+                            }
+                        }
+                        span { class: "hours-option-value",
+                            "{actual_hours_value}" span { class: "unit", "h / month" }
+                        }
+                        span { class: "hours-option-note",
+                            "Regular hours from the {s.current_month.name_en()} timesheet, including its daily edits. Overtime is excluded."
+                        }
+                    }
+                }
+                div { class: "hint hours-footnote",
+                    "Total hours = selected regular hours + actual overtime. The overtime multiplier is still applied inside the hourly-rate formula."
                 }
             }
         }
@@ -1050,6 +1313,10 @@ fn App() -> Element {
                                     let is_current = s.current_year == year && s.current_month == month;
                                     let key_click = key.clone();
                                     let net_class = if stats.net < 0.0 { "hist-v accent negative" } else { "hist-v accent" };
+                                    let hours_meta = match data.hours_basis {
+                                        HoursBasis::Average => format!("avg {} h", fmt_hours(stats.working_hours)),
+                                        HoursBasis::Actual => format!("{} h", fmt_hours(stats.working_hours)),
+                                    };
                                     rsx! {
                                         div {
                                             class: if is_current { "hist-row current" } else { "hist-row" },
@@ -1074,7 +1341,7 @@ fn App() -> Element {
                                                 }
                                             }
                                             div { class: "hist-meta",
-                                                "{stats.working_days} days · {fmt_hours(stats.working_hours)} h"
+                                                "{stats.working_days} days · {hours_meta}"
                                                 if stats.overtime_hours > 0.0 {
                                                     " · overtime {fmt_hours(stats.overtime_hours)} h × {stats.overtime_rate}×"
                                                 }
@@ -1853,6 +2120,75 @@ mod tests {
         assert!(rule(".manual-gross-btn").contains("min-height: 44px;"));
         assert!(rule(".stat-row .k .percent").contains("white-space: nowrap;"));
         assert!(rule(".rate-mode-note").contains("white-space: nowrap;"));
+        assert!(rule(".stat-row.hours-mode-btn").contains("width: 100%;"));
+        assert!(rule(".stat-row.hours-mode-btn").contains("min-height: 44px;"));
+        assert!(rule(".stat-row.hours-mode-btn").contains("border-bottom:"));
+        assert!(rule(".hours-option {").contains("width: 100%;"));
+        assert!(rule(".hours-option {").contains("min-height: 88px;"));
+        assert!(rule(".norm-tool-btn").contains("min-height: 44px;"));
+        assert!(rule(".hours-mode-btn:focus-visible").contains("var(--automata-accent)"));
+        assert!(rule(".hours-option:focus-visible").contains("var(--automata-accent)"));
+        assert!(rule(".norm-tool-btn:focus-visible").contains("var(--automata-accent)"));
+    }
+
+    #[test]
+    fn selecting_hours_basis_updates_only_the_current_month_mode() {
+        let mut state = AppState::default();
+        state.current_year = 2031;
+        state.current_month = Month::May;
+        state.current_mut().gross_salary = "1600".into();
+
+        select_hours_basis(&mut state, HoursBasis::Average);
+        assert_eq!(state.current_ref().unwrap().hours_basis, HoursBasis::Average);
+        select_hours_basis(&mut state, HoursBasis::Actual);
+        let md = state.current_ref().unwrap();
+        assert_eq!(md.hours_basis, HoursBasis::Actual);
+        assert_eq!(md.gross_salary, "1600");
+        assert!(state.average_norms.is_empty());
+    }
+
+    #[test]
+    fn saving_a_manual_norm_validates_then_selects_average_for_the_current_month() {
+        let mut state = AppState::default();
+        state.current_year = 2031;
+        state.current_month = Month::May;
+        state.current_mut().gross_salary = "1600".into();
+        state.current_mut().hours_basis = HoursBasis::Actual;
+        state.average_norms.insert(2031, 170.0);
+        state.average_norms.insert(2032, 171.0);
+
+        for invalid in ["", "0", "0.004", "744.01", "-5", "abc", "168h"] {
+            assert_eq!(save_monthly_norm(&mut state, invalid), Err(MONTHLY_NORM_ERROR), "{invalid}");
+            assert_eq!(state.average_norms.get(&2031), Some(&170.0), "{invalid}");
+            assert_eq!(state.current_ref().unwrap().hours_basis, HoursBasis::Actual, "{invalid}");
+            assert_eq!(state.current_ref().unwrap().gross_salary, "1600", "{invalid}");
+        }
+
+        assert_eq!(save_monthly_norm(&mut state, " 168,256 "), Ok(()));
+        assert_eq!(state.average_norms.get(&2031), Some(&168.26));
+        assert_eq!(state.average_norms.get(&2032), Some(&171.0));
+        let md = state.current_ref().unwrap();
+        assert_eq!(md.hours_basis, HoursBasis::Average);
+        assert_eq!(md.gross_salary, "1600");
+    }
+
+    #[test]
+    fn resetting_the_manual_norm_removes_only_the_selected_year_and_keeps_the_basis() {
+        let mut state = AppState::default();
+        state.current_year = 2031;
+        state.current_month = Month::May;
+        state.current_mut().hours_basis = HoursBasis::Average;
+        state.average_norms.insert(2031, 168.0);
+        state.average_norms.insert(2032, 171.0);
+
+        reset_monthly_norm_for_current_year(&mut state);
+        assert!(!state.average_norms.contains_key(&2031));
+        assert_eq!(state.average_norms.get(&2032), Some(&171.0));
+        assert_eq!(state.current_ref().unwrap().hours_basis, HoursBasis::Average);
+
+        state.current_mut().hours_basis = HoursBasis::Actual;
+        reset_monthly_norm_for_current_year(&mut state);
+        assert_eq!(state.current_ref().unwrap().hours_basis, HoursBasis::Actual);
     }
 
     #[test]

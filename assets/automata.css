@@ -1400,6 +1400,68 @@ input:focus-visible {
     color: var(--automata-ink);
 }
 
+.stat-row.hours-mode-btn {
+    width: 100%;
+    height: 44px;
+    min-height: 44px;
+    margin: 0;
+    padding: 0 13px 0 12px;
+    appearance: none;
+    -webkit-appearance: none;
+    color: inherit;
+    font: inherit;
+    text-align: left;
+    background: rgba(241, 241, 243, 0.032);
+    border: 0;
+    border-bottom: 1px solid rgba(241, 241, 243, 0.055);
+    border-radius: 0;
+    cursor: pointer;
+    transition: background 0.15s ease, color 0.15s ease;
+}
+
+.stat-row.hours-mode-btn:active,
+.stat-row.hours-mode-btn.active {
+    background: linear-gradient(90deg, rgba(255, 138, 31, 0.115), rgba(255, 138, 31, 0.025));
+}
+
+.stat-row.hours-mode-btn:active .v,
+.stat-row.hours-mode-btn.active .v {
+    color: var(--automata-accent-strong);
+}
+
+.stat-row.hours-mode-btn:focus-visible {
+    outline: 1px solid var(--automata-accent);
+    outline-offset: -2px;
+}
+
+.stat-row.hours-mode-btn .v {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+}
+
+.hours-basis-tag {
+    display: inline-flex;
+    flex-shrink: 0;
+    align-items: center;
+    height: 15px;
+    padding: 0 4px;
+    color: var(--automata-positive);
+    font-family: var(--automata-mono);
+    font-size: 7px;
+    font-weight: 500;
+    line-height: 1;
+    letter-spacing: 0.075em;
+    border: 1px solid rgba(78, 211, 122, 0.5);
+}
+
+.hours-mode-caret {
+    color: var(--automata-accent);
+    font-family: var(--automata-display);
+    font-size: 9px;
+    line-height: 1;
+}
+
 .rate-mode-warning {
     padding: 8px 12px;
     color: var(--automata-accent);
@@ -2301,6 +2363,285 @@ input:focus-visible {
     font-weight: 300;
     line-height: 1.5;
     letter-spacing: 0.015em;
+}
+
+/* Working-hours basis picker */
+.hours-month {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 4px 0 10px;
+    border-bottom: 1px solid rgba(241, 241, 243, 0.1);
+}
+
+.hours-month-label {
+    color: var(--automata-muted);
+    font-family: var(--automata-display);
+    font-size: 9px;
+    font-weight: 500;
+    line-height: 1.2;
+    letter-spacing: 0.135em;
+}
+
+.hours-month-value {
+    flex-shrink: 0;
+    color: var(--automata-accent);
+    font-family: var(--automata-mono);
+    font-size: 9.5px;
+    font-weight: 500;
+    line-height: 1.2;
+    letter-spacing: 0.045em;
+    white-space: nowrap;
+}
+
+.hours-intro {
+    margin: 12px 0 11px;
+    font-size: 13px;
+    line-height: 1.48;
+}
+
+.hours-options {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+
+.hours-option {
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 6px;
+    width: 100%;
+    min-height: 88px;
+    padding: 12px 13px;
+    appearance: none;
+    -webkit-appearance: none;
+    color: var(--automata-ink);
+    font-family: var(--automata-display);
+    text-align: left;
+    background: linear-gradient(108deg, rgba(20, 20, 23, 0.97), rgba(11, 11, 13, 0.97));
+    border: 1px solid rgba(241, 241, 243, 0.2);
+    border-radius: 0;
+    clip-path: polygon(0 0, calc(100% - 10px) 0, 100% 10px, 100% 100%, 10px 100%, 0 calc(100% - 10px));
+    cursor: pointer;
+    transition: color 0.15s ease, border-color 0.15s ease, background 0.15s ease;
+}
+
+.hours-option:active {
+    border-color: rgba(255, 138, 31, 0.72);
+    background: rgba(255, 138, 31, 0.075);
+}
+
+.hours-option.active {
+    background: linear-gradient(108deg, rgba(255, 138, 31, 0.13), rgba(17, 14, 12, 0.97) 63%);
+    border-color: rgba(255, 138, 31, 0.74);
+}
+
+.hours-option:focus-visible {
+    outline: 1px solid var(--automata-accent);
+    outline-offset: -3px;
+}
+
+.hours-option-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    width: 100%;
+}
+
+.hours-option-title {
+    color: var(--automata-muted);
+    font-family: var(--automata-display);
+    font-size: 11px;
+    font-weight: 500;
+    line-height: 1.2;
+    letter-spacing: 0.105em;
+    text-transform: uppercase;
+}
+
+.hours-option.active .hours-option-title {
+    color: var(--automata-accent);
+}
+
+.hours-option-mark {
+    display: grid;
+    flex: 0 0 20px;
+    place-items: center;
+    width: 20px;
+    height: 20px;
+    color: var(--automata-accent);
+    font-family: var(--automata-mono);
+    font-size: 11px;
+    font-weight: 500;
+    line-height: 1;
+    background: transparent;
+    border: 1px solid rgba(241, 241, 243, 0.27);
+}
+
+.hours-option-mark.on {
+    background: rgba(255, 138, 31, 0.14);
+    border-color: rgba(255, 138, 31, 0.8);
+}
+
+.hours-option-value {
+    display: flex;
+    align-items: baseline;
+    gap: 5px;
+    color: var(--automata-ink);
+    font-family: var(--automata-display);
+    font-size: 26px;
+    font-weight: 500;
+    line-height: 1.05;
+    letter-spacing: 0.012em;
+    font-variant-numeric: tabular-nums;
+}
+
+.hours-option-value .unit {
+    color: var(--automata-muted);
+    font-family: var(--automata-mono);
+    font-size: 9px;
+    font-weight: 400;
+    letter-spacing: 0.03em;
+}
+
+.hours-option-note {
+    color: var(--automata-muted);
+    font-family: var(--automata-display);
+    font-size: 11.5px;
+    font-weight: 400;
+    line-height: 1.38;
+    letter-spacing: 0.015em;
+}
+
+.hours-option-source {
+    display: block;
+    margin-top: 1px;
+    color: var(--automata-positive);
+    font-family: var(--automata-mono);
+    font-size: 8px;
+    font-weight: 400;
+    line-height: 1.45;
+    letter-spacing: 0.05em;
+    text-transform: uppercase;
+}
+
+.hours-option-source.custom {
+    color: var(--automata-accent-strong);
+}
+
+.hours-norm-warning {
+    padding: 9px 11px;
+    color: var(--automata-accent-strong);
+    font-family: var(--automata-display);
+    font-size: 12px;
+    font-weight: 400;
+    line-height: 1.4;
+    letter-spacing: 0.015em;
+    background: rgba(255, 138, 31, 0.065);
+    border-left: 2px solid var(--automata-accent);
+}
+
+.norm-tools {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 2px 10px;
+    margin: 0;
+    padding: 0 2px;
+}
+
+.norm-tool-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 44px;
+    min-height: 44px;
+    margin: 0;
+    padding: 0 6px;
+    appearance: none;
+    -webkit-appearance: none;
+    color: var(--automata-accent);
+    font-family: var(--automata-mono);
+    font-size: 9px;
+    font-weight: 500;
+    line-height: 1;
+    letter-spacing: 0.065em;
+    text-transform: uppercase;
+    background: transparent;
+    border: 0;
+    border-radius: 0;
+    cursor: pointer;
+}
+
+.norm-tool-btn.reset {
+    color: var(--automata-positive);
+}
+
+.norm-tool-btn:active {
+    color: var(--automata-accent-strong);
+}
+
+.norm-tool-btn.reset:active {
+    color: var(--automata-ink);
+}
+
+.norm-tool-btn:focus-visible {
+    outline: 1px solid var(--automata-accent);
+    outline-offset: -3px;
+}
+
+.norm-editor {
+    display: flex;
+    flex-direction: column;
+    margin: 0;
+    padding: 12px 12px 11px;
+    background: rgba(241, 241, 243, 0.035);
+    border: 1px solid rgba(241, 241, 243, 0.14);
+    border-left: 2px solid var(--automata-accent);
+}
+
+.norm-editor-hint {
+    margin: 0 0 9px;
+    font-size: 12px;
+    line-height: 1.42;
+}
+
+.norm-field.field.small {
+    margin-bottom: 0;
+}
+
+.norm-error {
+    margin: 8px 0 0;
+    color: var(--automata-negative);
+    font-family: var(--automata-display);
+    font-size: 12px;
+    font-weight: 400;
+    line-height: 1.4;
+    letter-spacing: 0.015em;
+}
+
+.norm-actions {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+    margin-top: 10px;
+}
+
+.norm-actions .btn {
+    width: 100%;
+    min-width: 0;
+    padding-right: 8px;
+    padding-left: 8px;
+}
+
+.hours-footnote {
+    margin: 12px 0 0;
+    padding-top: 10px;
+    font-size: 11.5px;
+    line-height: 1.45;
+    border-top: 1px solid rgba(241, 241, 243, 0.08);
 }
 
 /* Payment editor */
