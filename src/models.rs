@@ -156,6 +156,27 @@ pub struct DayEntry {
     pub overtime_hours: f64,
 }
 
+/// Which regular working hours a month uses for hourly-rate accounting.
+///
+/// `Actual` is the serde default so saved months created before this setting
+/// existed keep their original calculations. Runtime code constructing a new
+/// month uses `MonthData::new_month()`, which starts with the average norm.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+pub enum HoursBasis {
+    #[default]
+    Actual,
+    Average,
+}
+
+impl HoursBasis {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Actual => "Actual month hours",
+            Self::Average => "Average monthly hours",
+        }
+    }
+}
+
 #[derive(Clone, PartialEq, Debug, Default, Serialize, Deserialize)]
 pub struct MonthData {
     pub base_salary: String,
@@ -179,13 +200,24 @@ pub struct MonthData {
     /// Other payments of this month.
     #[serde(default)]
     pub payments: Vec<Payment>,
+    /// Regular-hours basis for the hourly rate and related hour statistics.
+    #[serde(default)]
+    pub hours_basis: HoursBasis,
 }
 impl MonthData {
+    /// Baseline shape used for legacy data and calculation tests: actual hours.
     pub fn new_default() -> Self {
         Self {
             overtime_preset: OvertimeRatePreset::X15,
             overtime_custom: 1.5,
             ..Default::default()
+        }
+    }
+    /// Defaults for a month the user has not created before.
+    pub fn new_month() -> Self {
+        Self {
+            hours_basis: HoursBasis::Average,
+            ..Self::new_default()
         }
     }
     pub fn has_data(&self) -> bool {
@@ -206,6 +238,9 @@ pub struct AppState {
     pub months: BTreeMap<String, MonthData>,
     pub schedule: WorkSchedule,
     pub tax: TaxSettings,
+    /// User-supplied average monthly norms, keyed by calendar year.
+    #[serde(default)]
+    pub average_norms: BTreeMap<i32, f64>,
 }
 impl Default for AppState {
     fn default() -> Self {
@@ -217,6 +252,7 @@ impl Default for AppState {
             months: BTreeMap::new(),
             schedule: WorkSchedule::default(),
             tax: TaxSettings::default(),
+            average_norms: BTreeMap::new(),
         }
     }
 }
@@ -232,7 +268,7 @@ impl AppState {
     }
     pub fn current_mut(&mut self) -> &mut MonthData {
         let key = self.current_key();
-        self.months.entry(key).or_insert_with(MonthData::new_default)
+        self.months.entry(key).or_insert_with(MonthData::new_month)
     }
     pub fn switch_to(&mut self, year: i32, month: Month) {
         self.current_year = year;
@@ -294,5 +330,20 @@ mod tests {
         assert!(!month.has_data());
         month.gross_salary = "1600".into();
         assert!(month.has_data());
+    }
+
+    #[test]
+    fn existing_months_use_actual_hours_and_new_months_start_with_average() {
+        assert_eq!(MonthData::default().hours_basis, HoursBasis::Actual);
+        assert_eq!(MonthData::new_default().hours_basis, HoursBasis::Actual);
+        let new_month = MonthData::new_month();
+        assert_eq!(new_month.hours_basis, HoursBasis::Average);
+        assert!(!new_month.has_data(), "a mode alone must not create a history entry");
+    }
+
+    #[test]
+    fn basis_labels_are_stable_and_english() {
+        assert_eq!(HoursBasis::Actual.label(), "Actual month hours");
+        assert_eq!(HoursBasis::Average.label(), "Average monthly hours");
     }
 }

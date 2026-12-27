@@ -1045,7 +1045,8 @@ fn App() -> Element {
                             for (key, data) in entries.into_iter().rev() {
                                 {
                                     let (year, month) = AppState::parse_key(&key);
-                                    let stats = calc::compute_for(&data, month, year, &s.schedule, &s.tax);
+                                    let average = calc::resolve_average_norm(year, &s.months, &s.schedule, &s.average_norms);
+                                    let stats = calc::compute_for(&data, month, year, &s.schedule, &s.tax, average.monthly_hours);
                                     let is_current = s.current_year == year && s.current_month == month;
                                     let key_click = key.clone();
                                     let net_class = if stats.net < 0.0 { "hist-v accent negative" } else { "hist-v accent" };

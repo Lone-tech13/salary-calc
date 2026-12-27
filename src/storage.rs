@@ -134,10 +134,12 @@ mod tests {
         state.tax.ndfl_rate = 0.15;
         state.schedule.hours[0] = 7.5;
         state.current_year = 2031;
+        state.average_norms.insert(2031, 168.25);
         let mut md = crate::models::MonthData::new_default();
         md.base_salary = "1200".into();
         md.gross_salary = "1600".into();
         md.net_hourly_target = Some(12.34);
+        md.hours_basis = crate::models::HoursBasis::Average;
         md.days.insert(3, crate::models::DayEntry { work_hours: Some(6.5), overtime_hours: 1.5 });
         md.payments.push(crate::models::Payment {
             id: "1".into(),
@@ -178,6 +180,8 @@ mod tests {
         month.remove("payments");
         month.remove("gross_salary");
         month.remove("net_hourly_target");
+        month.remove("hours_basis");
+        value.as_object_mut().unwrap().remove("average_norms");
         let path = test_path("legacy");
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(&path, serde_json::to_string(&value).unwrap()).unwrap();
@@ -189,16 +193,35 @@ mod tests {
         assert_eq!(md.gross, "1500");
         assert!(md.gross_salary.is_empty());
         assert_eq!(md.net_hourly_target, None);
+        assert_eq!(md.hours_basis, crate::models::HoursBasis::Actual);
+        assert!(loaded.average_norms.is_empty());
         assert!(md.overtime_hours.is_empty());
         assert!(md.days.values().all(|d| d.work_hours.is_none()));
         let schedule = loaded.schedule;
         let days = crate::calc::month_days(md, crate::models::Month::January, 2027, &schedule);
         let total: f64 = days.iter().map(|d| d.overtime_hours).sum();
         assert!((total - 13.0).abs() < 0.001);
-        let stats = crate::calc::compute_for(md, crate::models::Month::January, 2027, &schedule, &loaded.tax);
+        let stats = crate::calc::compute_for(md, crate::models::Month::January, 2027, &schedule, &loaded.tax, 0.0);
         assert_eq!(stats.gross, 0.0);
         assert_eq!(stats.net, 0.0);
         assert_eq!(stats.net_hourly_rate, 0.0);
+        let _ = fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
+    }
+
+    #[test]
+    fn loaded_manual_norms_are_normalized_and_invalid_ones_are_ignored() {
+        let mut state = AppState::default();
+        state.average_norms.insert(2030, -4.0);
+        state.average_norms.insert(2031, 168.256);
+        state.average_norms.insert(2032, 0.0);
+        state.average_norms.insert(2033, 800.0);
+        let path = test_path("norms");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, serde_json::to_string(&state).unwrap()).unwrap();
+
+        let loaded = load_from(&path);
+        assert_eq!(loaded.average_norms.len(), 1);
+        assert_eq!(loaded.average_norms.get(&2031), Some(&168.26));
         let _ = fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
     }
 
