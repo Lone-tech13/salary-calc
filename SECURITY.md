@@ -2,7 +2,7 @@
 
 ## Поддерживаемая версия и подпись
 
-Поддерживается только новый пакет **`io.github.lonetech13.salarycollector`**, начиная с `1.1.0 (versionCode 2)`. Сертификат подписи:
+Текущая версия — **`1.2.0 (versionCode 3)`**. Поддерживается только пакет **`io.github.lonetech13.salarycollector`**, начиная с `1.1.0 (versionCode 2)`. Сертификат подписи:
 
 - владелец: `CN=Salary/collector, O=Lone-tech13, C=BY`;
 - алгоритм ключа: RSA 4096 бит, подпись сертификата SHA256withRSA;
@@ -15,8 +15,8 @@ APK подписывается локально закрытым ключом, �
 Перед установкой проверьте APK:
 
 ```powershell
-Get-FileHash -Algorithm SHA256 .\Salary-Collector-1.1.0-arm64-v8a.apk
-& "$env:ANDROID_HOME\build-tools\35.0.0\apksigner.bat" verify --verbose --print-certs .\Salary-Collector-1.1.0-arm64-v8a.apk
+Get-FileHash -Algorithm SHA256 .\Salary-Collector-1.2.0-arm64-v8a.apk
+& "$env:ANDROID_HOME\build-tools\35.0.0\apksigner.bat" verify --verbose --print-certs .\Salary-Collector-1.2.0-arm64-v8a.apk
 ```
 
 `Verifies` должно присутствовать, v2 и v3 — `true`, подписант один, его SHA-256 должен совпадать с отпечатком выше. Не устанавливайте сборки с другим сертификатом или пакетом, даже если они называют себя Salary/collector.

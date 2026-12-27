@@ -40,6 +40,7 @@ pub struct Stats {
     /// Take-home pay for one regular hour, excluding Base and Other payments.
     pub net_hourly_rate: f64,
     /// Other payments before taxes.
+    #[allow(dead_code)]
     pub payments_gross: f64,
     /// Taxes withheld from other payments.
     pub payments_tax: f64,
@@ -47,6 +48,7 @@ pub struct Stats {
     /// base for the effective percentage shown next to the payments tax.
     pub payments_taxable_gross: f64,
     /// Other payments contribution to NET (gross minus payment taxes).
+    #[allow(dead_code)]
     pub payments_net: f64,
 }
 

@@ -1047,7 +1047,7 @@ fn App() -> Element {
                             active.set(ActiveWindow::None);
                         },
                         span { class: "hours-option-head",
-                            span { class: "hours-option-title", "Average monthly hours" }
+                            span { class: "hours-option-title", {HoursBasis::Average.label()} }
                             span { class: if hours_basis == HoursBasis::Average { "hours-option-mark on" } else { "hours-option-mark" },
                                 aria_hidden: "true",
                                 if hours_basis == HoursBasis::Average { "✓" }
@@ -1156,7 +1156,7 @@ fn App() -> Element {
                             active.set(ActiveWindow::None);
                         },
                         span { class: "hours-option-head",
-                            span { class: "hours-option-title", "Actual month hours" }
+                            span { class: "hours-option-title", {HoursBasis::Actual.label()} }
                             span { class: if hours_basis == HoursBasis::Actual { "hours-option-mark on" } else { "hours-option-mark" },
                                 aria_hidden: "true",
                                 if hours_basis == HoursBasis::Actual { "✓" }
