@@ -348,6 +348,33 @@ fn reset_norm_aria_label(year: i32, basis: HoursBasis) -> String {
     format!("Reset norm for {year} to automatic and keep {kept} selected")
 }
 
+/// Apply a global precision choice to every persisted norm and hourly target.
+/// Rounding a lower precision discards excess saved digits immediately, so a
+/// later increase pads zeros rather than resurrecting them. Invalid values
+/// that round outside their valid domain are removed rather than retained in
+/// a hidden stale form.
+fn apply_precision(state: &mut AppState, next: Precision) {
+    state.average_norms.retain(|_, value| {
+        if !value.is_finite() {
+            return false;
+        }
+        let rounded = precision::round_f64(*value, next);
+        if (0.01..=744.0).contains(&rounded) {
+            *value = rounded;
+            true
+        } else {
+            false
+        }
+    });
+    for month in state.months.values_mut() {
+        if let Some(target) = month.net_hourly_target {
+            let rounded = precision::round_f64(target, next);
+            month.net_hourly_target = (target.is_finite() && rounded > 0.0).then_some(rounded);
+        }
+    }
+    state.precision = next;
+}
+
 fn clear_norm_editor(
     mut edit_norm: Signal<bool>,
     mut norm_draft: Signal<String>,
@@ -707,7 +734,7 @@ fn App() -> Element {
                                                 if let Some(base_days) = baseline {
                                                     md.days = base_days;
                                                 }
-                                                calc::set_manual_overtime(md, month, year, &schedule, target);
+                                                calc::set_manual_overtime_with_precision(md, month, year, &schedule, target, precision);
                                             },
                                             onblur: move |_| {
                                                 overtime_draft.set(None);
@@ -1781,7 +1808,7 @@ fn App() -> Element {
                             aria_checked: if precision == option { "true" } else { "false" },
                             class: if precision == option { "preset-row precision-row active" } else { "preset-row precision-row" },
                             onclick: move |_| {
-                                state.write().precision = option;
+                                apply_precision(&mut state.write(), option);
                             },
                             span { class: "precision-copy",
                                 span { class: "preset-name", "{option.label()}" }
@@ -2425,5 +2452,30 @@ mod tests {
         assert!(css.contains("calc(100cqw * var(--value-inv, 0.15))"));
         let gross_inner = css.find(".gross .hud > .inner {").unwrap();
         assert!(css[gross_inner..gross_inner + 300].contains("container-type: inline-size;"));
+    }
+
+    #[test]
+    fn changing_precision_rounds_persisted_norms_and_targets_and_forgets_discarded_digits() {
+        let mut state = AppState::default();
+        state.precision = Precision::HundredThousandths;
+        state.current_year = 2031;
+        state.current_month = Month::May;
+        state.average_norms.insert(2031, 168.25655);
+        state.average_norms.insert(2032, -1.0);
+        state.current_mut().net_hourly_target = Some(10.12345);
+
+        apply_precision(&mut state, Precision::Thousandths);
+        assert_eq!(state.precision, Precision::Thousandths);
+        assert_eq!(state.average_norms.get(&2031), Some(&168.257));
+        assert!(!state.average_norms.contains_key(&2032));
+        assert_eq!(state.current_ref().unwrap().net_hourly_target, Some(10.123));
+
+        apply_precision(&mut state, Precision::HundredThousandths);
+        assert_eq!(state.average_norms.get(&2031), Some(&168.257));
+        assert_eq!(state.current_ref().unwrap().net_hourly_target, Some(10.123));
+
+        state.current_mut().net_hourly_target = Some(0.0001);
+        apply_precision(&mut state, Precision::Thousandths);
+        assert_eq!(state.current_ref().unwrap().net_hourly_target, None);
     }
 }

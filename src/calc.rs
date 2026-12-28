@@ -5,7 +5,8 @@ use crate::models::{
     TaxSettings, WorkSchedule,
 };
 use crate::holidays;
-use crate::precision::{self, terminal};
+use crate::precision::{self, decimal_from_f64, decimal_signed_or_zero, decimal_to_f64, decimal_unsigned_or_zero, round_decimal, terminal};
+use rust_decimal::Decimal;
 
 pub struct Stats {
     /// Manually entered total gross. It already includes Base salary and Other payments.
@@ -186,6 +187,7 @@ fn weekday_idx(w: Weekday) -> usize {
     }
 }
 
+#[cfg(test)]
 fn round2(v: f64) -> f64 { (v * 100.0).round() / 100.0 }
 
 #[derive(Clone, Copy, Debug)]
@@ -249,21 +251,22 @@ pub fn resolve_average_norm_with_precision(
     overrides: &BTreeMap<i32, f64>,
     precision: Precision,
 ) -> AverageNorm {
-    let annual_hours: f64 = Month::ALL
-        .iter()
-        .map(|month| {
-            let mut calendar = MonthData::new_default();
-            if let Some(saved) = months.get(&AppState::month_key(year, *month)) {
-                calendar.holiday_overrides = saved.holiday_overrides.clone();
-            }
-            month_days(&calendar, *month, year, schedule)
-                .iter()
-                .map(|day| day.work_hours)
-                .sum::<f64>()
-        })
-        .sum();
-    let auto_monthly_hours = terminal(annual_hours / 12.0, precision);
-    let custom = overrides.get(&year).copied().map(|value| terminal(value, precision));
+    let mut annual_decimal = Decimal::ZERO;
+    for month in Month::ALL {
+        let mut calendar = MonthData::new_default();
+        if let Some(saved) = months.get(&AppState::month_key(year, month)) {
+            calendar.holiday_overrides = saved.holiday_overrides.clone();
+        }
+        annual_decimal += month_days(&calendar, month, year, schedule)
+            .iter()
+            .fold(Decimal::ZERO, |sum, day| sum + decimal_from_f64(day.work_hours));
+    }
+    let annual_hours = decimal_to_f64(annual_decimal);
+    let auto_monthly_hours = decimal_to_f64(round_decimal(annual_decimal / Decimal::from(12), precision));
+    let custom = overrides.get(&year).copied().map(|value| round_decimal(decimal_from_f64(value), precision));
+    let custom = custom.filter(|value| {
+        *value >= Decimal::new(1, 2) && *value <= Decimal::from(744)
+    }).map(decimal_to_f64);
     let custom = custom.filter(|value| value.is_finite() && (0.01..=744.0).contains(value));
     match custom {
         Some(monthly_hours) => AverageNorm {
@@ -298,6 +301,7 @@ pub fn first_weekday_idx(year: i32, month: Month) -> usize {
     weekday_idx(date.weekday())
 }
 
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PaymentsBreakdown {
     pub gross: f64,
@@ -323,6 +327,7 @@ pub fn payment_occurrences(p: &Payment, days: &[DayInfo], days_in_month: u8) -> 
 }
 
 /// Aggregate all enabled other payments of the month, including their flat-rate taxes.
+#[cfg(test)]
 pub fn compute_payments_with_precision(
     md: &MonthData, days: &[DayInfo], days_in_month: u8, tax: &TaxSettings,
     precision: Precision,
@@ -362,21 +367,6 @@ fn compute_payments(
     compute_payments_with_precision(md, days, days_in_month, tax, Precision::TenThousandths)
 }
 
-/// Flat percentage factor used only by the hours-only hourly-rate formula.
-///
-/// It deliberately ignores the standard deduction, children and progressive
-/// NDFL bands: those belong to the full monthly NET calculation.
-fn salary_net_factor(tax: &TaxSettings) -> f64 {
-    let mut withheld = 0.0;
-    if tax.ndfl_enabled { withheld += tax.ndfl_rate; }
-    if tax.fszn_enabled { withheld += tax.fszn_rate; }
-    if tax.union_enabled { withheld += tax.union_rate; }
-    if !withheld.is_finite() {
-        return 0.0;
-    }
-    (1.0 - withheld).clamp(0.0, 1.0)
-}
-
 /// Gross needed to hit the saved take-home hourly target under the same
 /// hours-only formula that defines `Stats::net_hourly_rate`.
 ///
@@ -384,53 +374,138 @@ fn salary_net_factor(tax: &TaxSettings) -> f64 {
 /// deductions, children and progressive NDFL still affect the full monthly NET,
 /// but are not part of this inverse. Returns `None` when the target cannot be
 /// reached (no paid hours, 100%+ withholding, or a non-finite result).
+#[derive(Clone, Copy, Default)]
+struct DecimalPayments {
+    gross: Decimal,
+    taxable_gross: Decimal,
+    tax: Decimal,
+    net: Decimal,
+}
+
+#[derive(Clone, Copy, Default)]
+struct DecimalTaxes {
+    ndfl: Decimal,
+    fszen: Decimal,
+    union: Decimal,
+    deduction: Decimal,
+}
+
+fn max_zero(value: Decimal) -> Decimal {
+    if value > Decimal::ZERO { value } else { Decimal::ZERO }
+}
+
+fn decimal_payments(
+    md: &MonthData, days: &[DayInfo], days_in_month: u8, tax: &TaxSettings,
+    precision: Precision,
+) -> DecimalPayments {
+    let mut out = DecimalPayments::default();
+    for payment in &md.payments {
+        if !payment.enabled { continue; }
+        let amount = round_decimal(decimal_signed_or_zero(&payment.amount), precision);
+        if amount.is_zero() { continue; }
+        let occurrences = payment_occurrences(payment, days, days_in_month);
+        if occurrences == 0 { continue; }
+        let gross = amount * Decimal::from(occurrences);
+        let mut withheld = Decimal::ZERO;
+        if payment.taxed && amount > Decimal::ZERO {
+            out.taxable_gross += gross;
+            if payment.tax_ndfl { withheld += gross * decimal_from_f64(tax.ndfl_rate); }
+            if payment.tax_fszn { withheld += gross * decimal_from_f64(tax.fszn_rate); }
+            if payment.tax_union { withheld += gross * decimal_from_f64(tax.union_rate); }
+        }
+        out.gross += gross;
+        out.tax += withheld;
+        out.net += gross - withheld;
+    }
+    out
+}
+
+fn decimal_salary_factor(tax: &TaxSettings) -> Decimal {
+    let mut withheld = Decimal::ZERO;
+    if tax.ndfl_enabled { withheld += decimal_from_f64(tax.ndfl_rate); }
+    if tax.fszn_enabled { withheld += decimal_from_f64(tax.fszn_rate); }
+    if tax.union_enabled { withheld += decimal_from_f64(tax.union_rate); }
+    let factor = Decimal::ONE - withheld;
+    if factor <= Decimal::ZERO { Decimal::ZERO }
+    else if factor >= Decimal::ONE { Decimal::ONE }
+    else { factor }
+}
+
+fn decimal_taxes(gross: Decimal, tax: &TaxSettings) -> DecimalTaxes {
+    let base_value = decimal_from_f64(tax.base_value);
+    let mut deduction = Decimal::ZERO;
+    if tax.ndfl_enabled && tax.std_deduction {
+        let limit = base_value * decimal_from_f64(31.35);
+        if gross <= limit { deduction += base_value * decimal_from_f64(4.8); }
+    }
+    deduction += Decimal::from(tax.children) * decimal_from_f64(tax.child_deduction);
+
+    let ndfl = if tax.ndfl_enabled {
+        let taxable = max_zero(gross - deduction);
+        let ndfl_rate = decimal_from_f64(tax.ndfl_rate);
+        let threshold = decimal_from_f64(tax.ndfl_prog_threshold);
+        if tax.ndfl_progressive && taxable > threshold {
+            threshold * ndfl_rate + (taxable - threshold) * decimal_from_f64(tax.ndfl_prog_rate)
+        } else {
+            taxable * ndfl_rate
+        }
+    } else { Decimal::ZERO };
+    let fszen = if tax.fszn_enabled { gross * decimal_from_f64(tax.fszn_rate) } else { Decimal::ZERO };
+    let union = if tax.union_enabled { gross * decimal_from_f64(tax.union_rate) } else { Decimal::ZERO };
+    DecimalTaxes { ndfl, fszen, union, deduction }
+}
+
+fn decimal_hours(days: &[DayInfo], precision: Precision, overtime: bool) -> Decimal {
+    let raw = days.iter().fold(Decimal::ZERO, |sum, day| {
+        sum + decimal_from_f64(if overtime { day.overtime_hours } else { day.work_hours })
+    });
+    round_decimal(raw, precision)
+}
+
+fn decimal_accounted_hours(md: &MonthData, actual: Decimal, average_hours: f64) -> Decimal {
+    match md.hours_basis {
+        HoursBasis::Actual => actual,
+        HoursBasis::Average => {
+            if average_hours.is_finite() && average_hours > 0.0 {
+                decimal_from_f64(average_hours)
+            } else {
+                Decimal::ZERO
+            }
+        }
+    }
+}
+
+/// Gross needed to hit the saved take-home hourly target under the same
+/// hours-only formula that defines `Stats::net_hourly_rate`. All guard
+/// arithmetic is Decimal; the released gross is rounded exactly once.
 pub fn derive_gross_for_hourly_target(
     md: &MonthData, month: Month, year: i32,
     schedule: &WorkSchedule, tax: &TaxSettings, average_month_hours: f64,
     precision: Precision,
-) -> Option<f64> {
-    let target = md.net_hourly_target?;
-    if !target.is_finite() || target <= 0.0 {
+) -> Option<Decimal> {
+    let raw_target = md.net_hourly_target?;
+    if !raw_target.is_finite() || raw_target <= 0.0 {
         return None;
     }
+    let target = round_decimal(decimal_from_f64(raw_target), precision);
+    if target <= Decimal::ZERO { return None; }
     let days = month_days(md, month, year, schedule);
-    let actual_working_hours: f64 = days.iter().map(|d| d.work_hours).sum();
-    let overtime_hours: f64 = days.iter().map(|d| d.overtime_hours).sum();
-    let working_hours = accounted_working_hours(md, actual_working_hours, average_month_hours);
-    let overtime_rate = md.overtime_preset.value(md.overtime_custom);
+    let actual_working_hours = decimal_hours(&days, precision, false);
+    let overtime_hours = decimal_hours(&days, precision, true);
+    let working_hours = decimal_accounted_hours(md, actual_working_hours, average_month_hours);
+    let overtime_rate = decimal_from_f64(md.overtime_preset.value(md.overtime_custom));
     let weighted_hours = working_hours + overtime_hours * overtime_rate;
-    if !weighted_hours.is_finite() || weighted_hours <= 0.0 {
-        return None;
-    }
-    let factor = salary_net_factor(tax);
-    if !factor.is_finite() || factor <= 0.0 {
-        return None;
-    }
-    let payments = compute_payments_with_precision(md, &days, month.days_in_month(year), tax, precision);
-    let base_salary = terminal(parse_money(&md.base_salary), precision);
+    if weighted_hours <= Decimal::ZERO { return None; }
+    let factor = decimal_salary_factor(tax);
+    if factor <= Decimal::ZERO { return None; }
+    let payments = decimal_payments(md, &days, month.days_in_month(year), tax, precision);
+    let base_salary = round_decimal(decimal_unsigned_or_zero(&md.base_salary), precision);
     let gross = base_salary + (target * weighted_hours + payments.net) / factor;
-    if gross.is_finite() && gross > 0.0 {
-        let released = terminal(gross, precision);
-        (released > 0.0).then_some(released)
+    if gross > Decimal::ZERO {
+        let released = round_decimal(gross, precision);
+        (released > Decimal::ZERO).then_some(released)
     } else {
         None
-    }
-}
-
-/// Regular hours that enter the hourly-rate formula. Actual overtime is never
-/// replaced by this choice and is weighted separately at the saved coefficient.
-fn accounted_working_hours(
-    md: &MonthData, actual_working_hours: f64, average_month_hours: f64,
-) -> f64 {
-    match md.hours_basis {
-        HoursBasis::Actual => actual_working_hours,
-        HoursBasis::Average => {
-            if average_month_hours.is_finite() && average_month_hours > 0.0 {
-                average_month_hours
-            } else {
-                0.0
-            }
-        }
     }
 }
 
@@ -460,104 +535,96 @@ pub fn compute_for_precision(
     schedule: &WorkSchedule, tax: &TaxSettings, average_month_hours: f64,
     precision: Precision,
 ) -> Stats {
-    let base_salary = terminal(parse_money(&md.base_salary), precision);
-    let manual_gross = terminal(parse_money(&md.gross_salary), precision);
+    let rounded = |value: Decimal| round_decimal(value, precision);
+    let released = |value: Decimal| decimal_to_f64(rounded(value));
+    let base_salary = rounded(decimal_unsigned_or_zero(&md.base_salary));
+    let manual_gross = rounded(decimal_unsigned_or_zero(&md.gross_salary));
     let derived_gross = derive_gross_for_hourly_target(
-        md,
-        month,
-        year,
-        schedule,
-        tax,
-        average_month_hours,
-        precision,
+        md, month, year, schedule, tax, average_month_hours, precision,
     );
     let gross_derived = derived_gross.is_some();
-    let gross = match derived_gross {
+    let gross_decimal = match derived_gross {
         Some(value) => value,
-        None if md.net_hourly_target.is_some() => 0.0,
+        None if md.net_hourly_target.is_some() => Decimal::ZERO,
         None => manual_gross,
     };
     let days = month_days(md, month, year, schedule);
-
-    let working_days = days.iter().filter(|d| d.work_hours > 0.0).count() as u32;
-    let actual_working_hours = terminal(days.iter().map(|d| d.work_hours).sum(), precision);
-    let working_hours = accounted_working_hours(md, actual_working_hours, average_month_hours);
-    let overtime_hours = terminal(days.iter().map(|d| d.overtime_hours).sum(), precision);
+    let working_days = days.iter().filter(|day| day.work_hours > 0.0).count() as u32;
+    let actual_hours = decimal_hours(&days, precision, false);
+    let working_hours = decimal_accounted_hours(md, actual_hours, average_month_hours);
+    let overtime_hours = decimal_hours(&days, precision, true);
     let overtime_rate = md.overtime_preset.value(md.overtime_custom);
+    let overtime_rate_decimal = decimal_from_f64(overtime_rate);
+    let total_hours = rounded(working_hours + overtime_hours);
+    let weighted_hours = working_hours + overtime_hours * overtime_rate_decimal;
 
-    let total_hours = terminal(working_hours + overtime_hours, precision);
-    let weighted_hours = working_hours + overtime_hours * overtime_rate;
-
-    // Gross is now the total source of the month's pay. Until a positive
-    // amount is entered, stored Other payments must not produce a standalone
-    // NET from an empty Gross.
-    let has_gross = gross > 0.0;
+    let has_gross = gross_decimal > Decimal::ZERO;
     let payments = if has_gross {
-        compute_payments_with_precision(md, &days, month.days_in_month(year), tax, precision)
+        decimal_payments(md, &days, month.days_in_month(year), tax, precision)
     } else {
-        PaymentsBreakdown::default()
+        DecimalPayments::default()
     };
-    // The manually entered Gross includes Other payments. Remove their gross
-    // part before applying the ordinary salary tax rules, otherwise a bonus
-    // would be taxed once as salary and again as a payment.
-    let salary_part = (gross - payments.gross).max(0.0);
-    let tr = if has_gross {
-        apply_taxes(salary_part, tax)
-    } else {
-        TaxResult { net: 0.0, ndfl: 0.0, fszen: 0.0, union: 0.0, deduction: 0.0 }
-    };
+    let salary_part = max_zero(gross_decimal - payments.gross);
+    let tr = if has_gross { decimal_taxes(salary_part, tax) } else { DecimalTaxes::default() };
 
-    // Hours-only pools used by the implied hourly rates. The full NET above
-    // also contains Base and Other payments and is not divided by hours.
-    let gross_hours_pool = (gross - base_salary - payments.gross).max(0.0);
-    let hours_net_pool = ((gross - base_salary) * salary_net_factor(tax) - payments.net).max(0.0);
-
-    let (net_hourly_rate_raw, gross_rate_raw, working_hours_pay_raw, overtime_pay_raw) =
-        if weighted_hours > 0.0 && weighted_hours.is_finite() {
+    let gross_hours_pool = max_zero(gross_decimal - base_salary - payments.gross);
+    let hours_net_pool = max_zero((gross_decimal - base_salary) * decimal_salary_factor(tax) - payments.net);
+    let (net_rate_raw, gross_rate_raw, working_pay_raw, overtime_gross_raw, overtime_net_raw) =
+        if weighted_hours > Decimal::ZERO {
             let gross_rate = gross_hours_pool / weighted_hours;
             let net_rate = hours_net_pool / weighted_hours;
             (
                 net_rate,
                 gross_rate,
                 gross_hours_pool * working_hours / weighted_hours,
-                gross_rate * overtime_hours * overtime_rate,
+                gross_rate * overtime_hours * overtime_rate_decimal,
+                net_rate * overtime_hours * overtime_rate_decimal,
             )
         } else {
-            (0.0, 0.0, 0.0, 0.0)
+            (Decimal::ZERO, Decimal::ZERO, Decimal::ZERO, Decimal::ZERO, Decimal::ZERO)
         };
 
-    // Every displayed amount is a terminal result. Withholdings are rounded
-    // once, then NET balances the released GROSS so the ledger adds up at the
-    // selected precision. Hourly shares stay independent reference amounts.
-    let net_hourly_rate = terminal(net_hourly_rate_raw, precision);
-    let gross_hourly_rate = terminal(gross_rate_raw, precision);
-    let working_hours_pay = terminal(working_hours_pay_raw, precision);
-    let overtime_pay = terminal(overtime_pay_raw, precision);
-    let net_overtime_pay = terminal(
-        net_hourly_rate_raw * overtime_hours * overtime_rate,
-        precision,
-    );
-    let ndfl = terminal(tr.ndfl, precision);
-    let fszen = terminal(tr.fszen, precision);
-    let union = terminal(tr.union, precision);
-    let payments_tax = terminal(payments.tax, precision);
-    let deduction = terminal(tr.deduction, precision);
-    let net = if has_gross {
-        terminal(gross - ndfl - fszen - union - payments_tax, precision)
+    let net_hourly_rate = released(net_rate_raw);
+    let gross_hourly_rate = released(gross_rate_raw);
+    let working_hours_pay = released(working_pay_raw);
+    let overtime_pay = released(overtime_gross_raw);
+    let net_overtime_pay = released(overtime_net_raw);
+    let ndfl = rounded(tr.ndfl);
+    let fszen = rounded(tr.fszen);
+    let union = rounded(tr.union);
+    let payments_tax = rounded(payments.tax);
+    let deduction = rounded(tr.deduction);
+    let net_decimal = if has_gross {
+        rounded(gross_decimal - ndfl - fszen - union - payments_tax)
     } else {
-        0.0
+        Decimal::ZERO
     };
 
     Stats {
-        gross, gross_derived, working_days, working_hours, actual_working_hours,
-        overtime_hours, overtime_rate, overtime_pay, total_hours,
-        net, ndfl, fszen, union, deduction,
-        working_hours_pay, gross_hours_pool, hours_net_pool,
-        net_hourly_rate, gross_hourly_rate, net_overtime_pay,
-        payments_gross: payments.gross,
-        payments_tax,
-        payments_taxable_gross: payments.taxable_gross,
-        payments_net: payments.net,
+        gross: decimal_to_f64(gross_decimal),
+        gross_derived,
+        working_days,
+        working_hours: decimal_to_f64(working_hours),
+        actual_working_hours: decimal_to_f64(actual_hours),
+        overtime_hours: decimal_to_f64(overtime_hours),
+        overtime_rate,
+        overtime_pay,
+        total_hours: decimal_to_f64(total_hours),
+        net: decimal_to_f64(net_decimal),
+        ndfl: decimal_to_f64(ndfl),
+        fszen: decimal_to_f64(fszen),
+        union: decimal_to_f64(union),
+        deduction: decimal_to_f64(deduction),
+        working_hours_pay,
+        gross_hours_pool: released(gross_hours_pool),
+        hours_net_pool: released(hours_net_pool),
+        net_hourly_rate,
+        gross_hourly_rate,
+        net_overtime_pay,
+        payments_gross: released(payments.gross),
+        payments_tax: decimal_to_f64(payments_tax),
+        payments_taxable_gross: released(payments.taxable_gross),
+        payments_net: released(payments.net),
     }
 }
 
@@ -571,8 +638,11 @@ pub fn compute_for(
     )
 }
 
-struct TaxResult { #[allow(dead_code)] net: f64, ndfl: f64, fszen: f64, union: f64, deduction: f64 }
+#[cfg(test)]
+#[allow(dead_code)]
+struct TaxResult { net: f64, ndfl: f64, fszen: f64, union: f64, deduction: f64 }
 
+#[cfg(test)]
 fn apply_taxes(gross: f64, t: &TaxSettings) -> TaxResult {
     let mut net = gross;
     let mut deduction = 0.0;
@@ -605,46 +675,56 @@ fn apply_taxes(gross: f64, t: &TaxSettings) -> TaxResult {
 /// timesheet (Mon-Fri, not a holiday, non-zero working hours), at most 12 overtime hours per day.
 /// Decrease: subtract the difference from the last day of the month that has overtime hours;
 /// working hours are never touched.
-pub fn set_manual_overtime(
+pub fn set_manual_overtime_with_precision(
     md: &mut MonthData, month: Month, year: i32, schedule: &WorkSchedule, target: f64,
+    precision: Precision,
 ) {
-    let target = if target.is_finite() { round2(target.max(0.0)) } else { 0.0 };
+    let round = |value: f64| crate::precision::round_f64(value, precision);
+    let unit = 10_f64.powi(-(precision.decimals() as i32));
+    let target = if target.is_finite() { round(target.max(0.0)) } else { 0.0 };
     let days_in_month = month.days_in_month(year);
     let current: f64 = md.days.iter()
         .filter(|(day, _)| **day >= 1 && **day <= days_in_month)
         .map(|(_, entry)| entry.overtime_hours.max(0.0))
         .sum();
-    let current = round2(current);
-    if (target - current).abs() < 0.005 { return; }
+    let current = round(current);
+    if (target - current).abs() < unit * 0.49 { return; }
 
     if target > current {
-        let mut remaining = round2(target - current);
+        let mut remaining = round(target - current);
         for day in 1..=days_in_month {
             if remaining <= 0.0 { break; }
             let info = make_day_info(md, month, year, schedule, day);
             if !info.is_working() { continue; }
             let existing = md.days.get(&day).map(|e| e.overtime_hours.max(0.0)).unwrap_or(0.0);
-            let room = (12.0 - existing).max(0.0);
+            let room = round((12.0 - existing).max(0.0));
             if room <= 0.0 { continue; }
             let add = remaining.min(room);
-            let new_value = round2(existing + add);
+            let new_value = round(existing + add);
             md.days.entry(day).or_insert_with(DayEntry::default).overtime_hours = new_value;
-            remaining = round2(remaining - add);
+            remaining = round(remaining - add);
         }
     } else {
-        let mut remaining = round2(current - target);
+        let mut remaining = round(current - target);
         for day in (1..=days_in_month).rev() {
             if remaining <= 0.0 { break; }
             let existing = md.days.get(&day).map(|e| e.overtime_hours.max(0.0)).unwrap_or(0.0);
             if existing <= 0.0 { continue; }
             let take = remaining.min(existing);
-            let new_value = round2((existing - take).max(0.0));
+            let new_value = round((existing - take).max(0.0));
             if let Some(entry) = md.days.get_mut(&day) {
                 entry.overtime_hours = new_value;
             }
-            remaining = round2(remaining - take);
+            remaining = round(remaining - take);
         }
     }
+}
+
+#[cfg(test)]
+pub fn set_manual_overtime(
+    md: &mut MonthData, month: Month, year: i32, schedule: &WorkSchedule, target: f64,
+) {
+    set_manual_overtime_with_precision(md, month, year, schedule, target, Precision::TenThousandths);
 }
 
 /// Migrate old saved months: the legacy manually entered OVERTIME HOURS text becomes a
@@ -668,11 +748,15 @@ pub fn migrate_state(state: &mut AppState) {
     for key in keys {
         let (year, month) = AppState::parse_key(&key);
         let Some(md) = state.months.get_mut(&key) else { continue; };
+        if let Some(target) = md.net_hourly_target {
+            let rounded = terminal(target, precision);
+            md.net_hourly_target = (target.is_finite() && rounded > 0.0).then_some(rounded);
+        }
         let has_timesheet_overtime = md.days.values().any(|d| d.overtime_hours > 0.0);
         if !has_timesheet_overtime && !md.overtime_hours.trim().is_empty() {
             let target = parse_money(&md.overtime_hours);
             if target > 0.0 {
-                set_manual_overtime(md, month, year, &schedule, target);
+                set_manual_overtime_with_precision(md, month, year, &schedule, target, precision);
             }
             md.overtime_hours.clear();
         }
@@ -1769,5 +1853,70 @@ mod tests {
             assert_eq!(fmt_hours(s.working_hours, precision), "90");
             assert_eq!(fmt_hours(s.overtime_hours, precision), "5");
         }
+    }
+
+    #[test]
+    fn computed_tax_ties_round_half_away_from_exact_decimal_products() {
+        use crate::precision::fmt_money;
+
+        let schedule = WorkSchedule::default();
+        let tax = TaxSettings::default();
+        let mut md = MonthData::new_default();
+        md.gross_salary = "200.45".into();
+        // Exact: NDFL = (200.45 - 177.60) * 0.13 = 2.9705, FSZN = 2.0045.
+        let p3 = compute_for_precision(&md, Month::January, 2027, &schedule, &tax, 0.0, Precision::Thousandths);
+        assert_eq!(fmt_money(p3.ndfl, Precision::Thousandths), "2,971");
+        assert_eq!(fmt_money(p3.fszen, Precision::Thousandths), "2,005");
+        assert_eq!(fmt_money(p3.net, Precision::Thousandths), "195,474");
+        assert_eq!(p3.net, p3.gross - p3.ndfl - p3.fszen);
+
+        md.gross_salary = "204.015".into();
+        // Exact: NDFL = 26.415 * 0.13 = 3.43395, FSZN = 2.04015.
+        let p4 = compute_for_precision(&md, Month::January, 2027, &schedule, &tax, 0.0, Precision::TenThousandths);
+        assert_eq!(fmt_money(p4.ndfl, Precision::TenThousandths), "3,4340");
+        assert_eq!(fmt_money(p4.fszen, Precision::TenThousandths), "2,0402");
+        assert_eq!(fmt_money(p4.net, Precision::TenThousandths), "198,5408");
+        assert_eq!(p4.net, p4.gross - p4.ndfl - p4.fszen);
+    }
+
+    #[test]
+    fn stale_unrounded_target_is_defensively_rounded_before_the_formula() {
+        let schedule = WorkSchedule::default();
+        let tax = TaxSettings::default();
+        let mut stale = MonthData::new_default();
+        stale.base_salary = "1000".into();
+        stale.net_hourly_target = Some(10.12345);
+        let mut stored = stale.clone();
+        stored.net_hourly_target = Some(10.123);
+        let from_stale = compute_for_precision(
+            &stale, Month::December, 2026, &schedule, &tax, 0.0, Precision::Thousandths,
+        );
+        let from_stored = compute_for_precision(
+            &stored, Month::December, 2026, &schedule, &tax, 0.0, Precision::Thousandths,
+        );
+        assert!(from_stale.gross_derived);
+        assert_eq!(from_stale.gross, from_stored.gross);
+        assert_eq!(from_stale.net, from_stored.net);
+        assert_eq!(stale.net_hourly_target, Some(10.12345));
+    }
+
+    #[test]
+    fn manual_overtime_entry_distributes_at_the_selected_precision() {
+        let schedule = WorkSchedule::default();
+        let tax = TaxSettings::default();
+        for (precision, expected) in [
+            (Precision::Thousandths, 1.235),
+            (Precision::TenThousandths, 1.2345),
+            (Precision::HundredThousandths, 1.2345),
+        ] {
+            let mut md = MonthData::new_default();
+            set_manual_overtime_with_precision(&mut md, Month::December, 2026, &schedule, 1.2345, precision);
+            let stats = compute_for_precision(&md, Month::December, 2026, &schedule, &tax, 0.0, precision);
+            assert_eq!(stats.overtime_hours, expected, "{precision:?}");
+        }
+        let mut md = MonthData::new_default();
+        set_manual_overtime_with_precision(&mut md, Month::December, 2026, &schedule, 1.23456, Precision::TenThousandths);
+        let stats = compute_for_precision(&md, Month::December, 2026, &schedule, &tax, 0.0, Precision::TenThousandths);
+        assert_eq!(stats.overtime_hours, 1.2346);
     }
 }

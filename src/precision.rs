@@ -19,6 +19,27 @@ fn from_f64(value: f64) -> Option<Decimal> {
     Decimal::from_str_exact(&value.to_string()).ok()
 }
 
+/// Convert a stored/input numeric value to its shortest decimal text before
+/// guard-precision arithmetic. Non-finite guardrails become zero.
+pub fn decimal_from_f64(value: f64) -> Decimal {
+    from_f64(value).unwrap_or(Decimal::ZERO)
+}
+
+pub fn decimal_to_f64(value: Decimal) -> f64 {
+    value
+        .to_f64()
+        .filter(|number| number.is_finite())
+        .unwrap_or(0.0)
+}
+
+pub fn decimal_unsigned_or_zero(text: &str) -> Decimal {
+    decimal_unsigned(text).unwrap_or(Decimal::ZERO)
+}
+
+pub fn decimal_signed_or_zero(text: &str) -> Decimal {
+    decimal_signed(text).unwrap_or(Decimal::ZERO)
+}
+
 fn clean_digits(text: &str) -> String {
     text.chars()
         .filter(|c| c.is_ascii_digit() || *c == '.' || *c == ',')
