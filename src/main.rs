@@ -13,7 +13,7 @@ mod settings;
 mod storage;
 
 use calc::{parse_money, parse_signed_money};
-use precision::{fmt_money as fmt_byr, fmt_hours};
+use precision::{fmt_hours, MoneyDisplay};
 use brand::BrandButtonArtwork;
 
 const DAY_NAMES: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
@@ -82,6 +82,23 @@ fn rate_width_em(text: &str) -> f64 {
 /// results scale down instead of being replaced by an ellipsis.
 fn amount_fit_inverse(text: &str) -> f64 {
     1.43 / text.trim().chars().count().max(1) as f64
+}
+
+/// The visible sign, not the unrounded value, decides sign-coloured styling.
+/// The formatter never emits a negative zero, so a tiny negative that rounds
+/// away must not be styled as a negative amount.
+fn money_is_negative(display: &str) -> bool {
+    display.starts_with('−')
+}
+
+/// A deduction preview is additive, but `+0,00` would suggest a contribution
+/// that the user cannot see after display rounding.
+fn money_with_display_plus(display: &str) -> String {
+    if display.chars().any(|c| matches!(c, '1'..='9')) {
+        format!("+{display}")
+    } else {
+        display.to_string()
+    }
 }
 
 /// Amount input sanitizer: digits, separators, spaces and a single leading minus sign.
@@ -375,6 +392,13 @@ fn apply_precision(state: &mut AppState, next: Precision) {
     state.precision = next;
 }
 
+/// Switch only how monetary values are presented. Nothing is recalculated or
+/// re-rounded in storage, so turning the mode back off reveals the exact
+/// configured-precision view again.
+fn toggle_money_hundredths(state: &mut AppState) {
+    state.show_money_in_hundredths = !state.show_money_in_hundredths;
+}
+
 fn clear_norm_editor(
     mut edit_norm: Signal<bool>,
     mut norm_draft: Signal<String>,
@@ -426,6 +450,7 @@ fn App() -> Element {
 
     let s = state();
     let precision = s.precision;
+    let money = MoneyDisplay::new(precision, s.show_money_in_hundredths);
     let current = displayed_month(&s);
     let stats = calc::compute(&s);
     let average_norm = calc::resolve_average_norm_with_precision(
@@ -461,8 +486,6 @@ fn App() -> Element {
     let payments = current.payments.clone();
     let month_number = Month::ALL.iter().position(|month| *month == s.current_month).map(|index| index + 1).unwrap_or(1);
     let month_code = format!("{month_number:02}");
-    let net_column_class = if stats.net < 0.0 { "earn-col net negative" } else { "earn-col net" };
-    let net_value_class = if stats.net < 0.0 { "value amount-neg" } else { "value amount-pos" };
     let gross_chars = current.gross_salary.chars().count().max(1);
     let gross_input_style = format!("width: calc({gross_chars}ch + 3px);");
     let hourly_target = current.net_hourly_target;
@@ -477,7 +500,7 @@ fn App() -> Element {
     };
     let hourly_edit_start = hourly_target.unwrap_or(stats.net_hourly_rate);
     let gross_calculated_display = if stats.gross_derived {
-        fmt_byr(stats.gross, precision)
+        money.fmt_money(stats.gross)
     } else {
         "—".to_string()
     };
@@ -485,7 +508,10 @@ fn App() -> Element {
         "--value-inv: {:.5};",
         amount_fit_inverse(&gross_calculated_display),
     );
-    let net_display = fmt_byr(stats.net, precision);
+    let net_display = money.fmt_money(stats.net);
+    let net_is_negative = money_is_negative(&net_display);
+    let net_column_class = if net_is_negative { "earn-col net negative" } else { "earn-col net" };
+    let net_value_class = if net_is_negative { "value amount-neg" } else { "value amount-pos" };
     let net_value_style = format!("--value-inv: {:.5};", amount_fit_inverse(&net_display));
     let hours_value = fmt_hours(stats.working_hours, precision);
     let actual_hours_value = fmt_hours(stats.actual_working_hours, precision);
@@ -882,8 +908,8 @@ fn App() -> Element {
                                 role: "group",
                                 aria_label: format!(
                                     "Hourly pay. Gross {} BYN. Net {} BYN.{}",
-                                    fmt_byr(stats.gross_hourly_rate, precision),
-                                    fmt_byr(hourly_display, precision),
+                                    money.fmt_money(stats.gross_hourly_rate),
+                                    money.fmt_money(hourly_display),
                                     if hourly_target_active { " Net is the editable target." } else { "" },
                                 ),
                                 span { class: "k pay-label",
@@ -896,7 +922,7 @@ fn App() -> Element {
                                 span { class: "v pay-pair hourly-pay-pair",
                                     span { class: "pay-part pay-gross",
                                         span { class: "pay-kind", "GROSS" }
-                                        span { class: "pay-number", "{fmt_byr(stats.gross_hourly_rate, precision)}" }
+                                        span { class: "pay-number", "{money.fmt_money(stats.gross_hourly_rate)}" }
                                         span { class: "unit", "BYN" }
                                     }
                                     span { class: "pay-net-wrap",
@@ -929,8 +955,8 @@ fn App() -> Element {
                                             button { r#type: "button", class: "pay-part pay-net hourly-rate-btn",
                                                 aria_label: format!(
                                                     "Edit net hourly rate, current {} BYN; gross hourly is {} BYN",
-                                                    fmt_byr(hourly_display, precision),
-                                                    fmt_byr(stats.gross_hourly_rate, precision),
+                                                    money.fmt_money(hourly_display),
+                                                    money.fmt_money(stats.gross_hourly_rate),
                                                 ),
                                                 aria_expanded: if hourly_target_active { "true" } else { "false" },
                                                 onclick: move |_| {
@@ -939,7 +965,7 @@ fn App() -> Element {
                                                     edit_hourly.set(true);
                                                 },
                                                 span { class: "pay-kind", "NET" }
-                                                span { class: "pay-number", "{fmt_byr(hourly_display, precision)}" }
+                                                span { class: "pay-number", "{money.fmt_money(hourly_display)}" }
                                                 span { class: "unit", "BYN" }
                                             }
                                         }
@@ -997,21 +1023,21 @@ fn App() -> Element {
                                 role: "group",
                                 aria_label: format!(
                                     "Overtime pay. Gross {} BYN. Net {} BYN.",
-                                    fmt_byr(stats.overtime_pay, precision),
-                                    fmt_byr(stats.net_overtime_pay, precision),
+                                    money.fmt_money(stats.overtime_pay),
+                                    money.fmt_money(stats.net_overtime_pay),
                                 ),
                                 span { class: "k pay-label", "OVERTIME PAY" }
                                 span { class: "v pay-pair overtime-pay-pair",
                                     span { class: "pay-part pay-gross",
                                         span { class: "pay-kind", "GROSS" }
-                                        span { class: "pay-number", "{fmt_byr(stats.overtime_pay, precision)}" }
+                                        span { class: "pay-number", "{money.fmt_money(stats.overtime_pay)}" }
                                         span { class: "unit", "BYN" }
                                     }
                                     span { class: "pay-net-wrap",
                                         span { class: "pay-slash", aria_hidden: "true", "/" }
                                         span { class: "pay-part pay-net",
                                             span { class: "pay-kind", "NET" }
-                                            span { class: "pay-number", "{fmt_byr(stats.net_overtime_pay, precision)}" }
+                                            span { class: "pay-number", "{money.fmt_money(stats.net_overtime_pay)}" }
                                             span { class: "unit", "BYN" }
                                         }
                                     }
@@ -1024,27 +1050,27 @@ fn App() -> Element {
                             if s.tax.ndfl_enabled {
                                 StatRow { k: "NDFL",
                                     percent: Some(calc::fmt_percent(s.tax.ndfl_rate)),
-                                    v: fmt_byr(-stats.ndfl, precision), accent: true }
+                                    v: money.fmt_money(-stats.ndfl), accent: true }
                             }
                             if s.tax.fszn_enabled {
                                 StatRow { k: "FSZN",
                                     percent: Some(calc::fmt_percent(s.tax.fszn_rate)),
-                                    v: fmt_byr(-stats.fszen, precision), accent: true }
+                                    v: money.fmt_money(-stats.fszen), accent: true }
                             }
                             if s.tax.union_enabled {
                                 StatRow { k: "Trade union",
                                     percent: Some(calc::fmt_percent(s.tax.union_rate)),
-                                    v: fmt_byr(-stats.union, precision), accent: true }
+                                    v: money.fmt_money(-stats.union), accent: true }
                             }
                             if stats.payments_tax > 0.0 {
                                 // Payment amounts already live inside the entered Gross;
                                 // only their additional withholding is a separate NET deduction.
                                 StatRow { k: "Other payments tax",
                                     percent: payments_tax_percent,
-                                    v: fmt_byr(-stats.payments_tax, precision), accent: true }
+                                    v: money.fmt_money(-stats.payments_tax), accent: true }
                             }
                             if stats.deduction > 0.0 && s.tax.ndfl_enabled {
-                                StatRow { k: "Deduction", v: format!("+{}", fmt_byr(stats.deduction, precision)), dim: true }
+                                StatRow { k: "Deduction", v: money_with_display_plus(&money.fmt_money(stats.deduction)), dim: true }
                             }
                         }
                     }
@@ -1433,7 +1459,9 @@ fn App() -> Element {
                                     let stats = calc::compute_for_precision(&data, month, year, &s.schedule, &s.tax, average.monthly_hours, precision);
                                     let is_current = s.current_year == year && s.current_month == month;
                                     let key_click = key.clone();
-                                    let net_class = if stats.net < 0.0 { "hist-v accent negative" } else { "hist-v accent" };
+                                    let gross_display = money.fmt_money(stats.gross);
+                                    let net_display = money.fmt_money(stats.net);
+                                    let net_class = if money_is_negative(&net_display) { "hist-v accent negative" } else { "hist-v accent" };
                                     let hours_meta = match data.hours_basis {
                                         HoursBasis::Average => format!("avg {} h", fmt_hours(stats.working_hours, precision)),
                                         HoursBasis::Actual => format!("{} h", fmt_hours(stats.working_hours, precision)),
@@ -1454,11 +1482,11 @@ fn App() -> Element {
                                             div { class: "hist-body",
                                                 div { class: "hist-kv",
                                                     span { class: "hist-k", "GROSS" }
-                                                    span { class: "hist-v", "{fmt_byr(stats.gross, precision)}" }
+                                                    span { class: "hist-v", "{gross_display}" }
                                                 }
                                                 div { class: "hist-kv",
                                                     span { class: "hist-k", "NET" }
-                                                    span { class: "{net_class}", "{fmt_byr(stats.net, precision)}" }
+                                                    span { class: "{net_class}", "{net_display}" }
                                                 }
                                             }
                                             div { class: "hist-meta",
@@ -1523,7 +1551,8 @@ fn App() -> Element {
                                 let p_toggle = p.clone();
                                 let p_del = p.clone();
                                 let amount = parse_signed_money(&p.amount);
-                                let amount_class = if amount < 0.0 { "payment-amount amount-neg" } else { "payment-amount amount-pos" };
+                                let amount_display = money.fmt_money(amount);
+                                let amount_class = if money_is_negative(&amount_display) { "payment-amount amount-neg" } else { "payment-amount amount-pos" };
                                 let row_class = if p.enabled { "payment-row" } else { "payment-row disabled" };
                                 let check_class = if p.enabled { "payment-check on" } else { "payment-check off" };
                                 let check_label = if p.enabled { "Disable payment" } else { "Enable payment" };
@@ -1555,7 +1584,7 @@ fn App() -> Element {
                                             if !p.name.trim().is_empty() {
                                                 span { class: "payment-title", "{p.name}" }
                                             }
-                                            span { class: "{amount_class}", "{fmt_byr(amount, precision)} BYN" }
+                                            span { class: "{amount_class}", "{amount_display} BYN" }
                                         }
                                         button {
                                             r#type: "button",
@@ -1823,6 +1852,32 @@ fn App() -> Element {
                 div { class: "hint",
                     "Applies to every month, hourly rate, tax and norm. The selected precision is saved immediately."
                 }
+                button {
+                    r#type: "button",
+                    role: "switch",
+                    aria_checked: if s.show_money_in_hundredths { "true" } else { "false" },
+                    aria_label: "Show money to hundredths",
+                    class: if s.show_money_in_hundredths {
+                        "preset-row precision-row money-display-toggle active"
+                    } else {
+                        "preset-row precision-row money-display-toggle"
+                    },
+                    onclick: move |_| toggle_money_hundredths(&mut state.write()),
+                    span { class: "precision-copy",
+                        span { class: "preset-name", "Show money to hundredths" }
+                        span { class: "precision-desc",
+                            if s.show_money_in_hundredths {
+                                "On · BYN amounts and money rates have 2 decimal places"
+                            } else {
+                                "Off · BYN amounts follow the selected precision"
+                            }
+                        }
+                    }
+                    span { class: "money-display-switch", aria_hidden: "true" }
+                }
+                div { class: "hint precision-display-note",
+                    "Display only. Calculations and saved norms and targets keep the selected rounding precision."
+                }
                 div { class: "hint precision-note",
                     "Intermediate calculations keep their guard digits. Entered norms and targets are rounded to the selected places."
                 }
@@ -1935,7 +1990,7 @@ fn App() -> Element {
                         oninput: move |e| draft.write().tax.base_value = parse_money(&e.value()) }
                     span { class: "unit", "BYN" }
                 }
-                div { class: "hint", "Deduction = base value × 4.8 = {fmt_byr(d.tax.base_value * 4.8, precision)}" }
+                div { class: "hint", "Deduction = base value × 4.8 = {money.fmt_money(d.tax.base_value * 4.8)}" }
             }
         }
 
@@ -2477,5 +2532,114 @@ mod tests {
         state.current_mut().net_hourly_target = Some(0.0001);
         apply_precision(&mut state, Precision::Thousandths);
         assert_eq!(state.current_ref().unwrap().net_hourly_target, None);
+    }
+
+    #[test]
+    fn money_hundredths_toggle_is_presentation_only_and_reversible() {
+        let mut state = AppState::default();
+        state.current_year = 2031;
+        state.current_month = Month::May;
+        state.precision = Precision::HundredThousandths;
+        state.average_norms.insert(2031, 168.25655);
+        {
+            let md = state.current_mut();
+            md.base_salary = "1000".into();
+            md.gross_salary = "2000.45678".into();
+            md.net_hourly_target = Some(10.12345);
+            md.payments.push(Payment {
+                id: "1".into(),
+                name: "Bonus".into(),
+                amount: "123.45678".into(),
+                frequency: PaymentFrequency::Monthly,
+                custom_days: BTreeSet::new(),
+                enabled: true,
+                taxed: true,
+                tax_ndfl: true,
+                tax_fszn: true,
+                tax_union: false,
+            });
+        }
+        let original = state.clone();
+        let numbers = |snapshot: &AppState| {
+            let stats = calc::compute(snapshot);
+            vec![
+                stats.gross, stats.net, stats.ndfl, stats.fszen, stats.union,
+                stats.working_hours, stats.overtime_hours, stats.gross_hourly_rate,
+                stats.net_hourly_rate, stats.overtime_pay, stats.net_overtime_pay,
+                stats.payments_tax, stats.deduction,
+            ]
+        };
+        let before = numbers(&original);
+        assert!(!state.show_money_in_hundredths);
+
+        toggle_money_hundredths(&mut state);
+
+        assert!(state.show_money_in_hundredths);
+        let mut expected = original.clone();
+        expected.show_money_in_hundredths = true;
+        assert_eq!(state, expected, "only the presentation flag may change");
+        assert_eq!(state.precision, Precision::HundredThousandths);
+        assert_eq!(state.current_ref().unwrap().net_hourly_target, Some(10.12345));
+        assert_eq!(state.average_norms.get(&2031), Some(&168.25655));
+        assert_eq!(state.current_ref().unwrap().gross_salary, "2000.45678");
+        assert_eq!(state.current_ref().unwrap().payments[0].amount, "123.45678");
+        assert_eq!(numbers(&state), before, "calculations must not depend on the display mode");
+
+        toggle_money_hundredths(&mut state);
+        assert_eq!(state, original, "turning the mode off must restore the exact prior state");
+    }
+
+    #[test]
+    fn money_hundredths_never_changes_the_calculation_places_or_saved_inputs() {
+        let mut state = AppState::default();
+        state.precision = Precision::HundredThousandths;
+        state.show_money_in_hundredths = true;
+        state.current_year = 2031;
+        state.current_month = Month::May;
+        state.average_norms.insert(2031, 168.25655);
+        state.current_mut().net_hourly_target = Some(10.12345);
+
+        apply_precision(&mut state, Precision::Thousandths);
+
+        assert!(state.show_money_in_hundredths, "precision changes leave display mode alone");
+        assert_eq!(state.precision, Precision::Thousandths);
+        assert_eq!(state.average_norms.get(&2031), Some(&168.257));
+        assert_eq!(state.current_ref().unwrap().net_hourly_target, Some(10.123));
+        let shown = MoneyDisplay::new(state.precision, state.show_money_in_hundredths);
+        assert_eq!(shown.fmt_money(10.123), "10,12");
+        assert_eq!(MoneyDisplay::new(state.precision, false).fmt_money(10.123), "10,123");
+    }
+
+    #[test]
+    fn displayed_money_sign_is_taken_from_the_rounded_text() {
+        // The configured three-place result is -0.004; displaying it to
+        // hundredths rounds it to zero without a negative sign.
+        let shown_tiny_negative = MoneyDisplay::new(Precision::Thousandths, true).fmt_money(-0.004);
+        assert_eq!(shown_tiny_negative, "0,00");
+        assert!(!money_is_negative(&shown_tiny_negative));
+
+        let shown_negative = MoneyDisplay::new(Precision::Thousandths, true).fmt_money(-0.005);
+        assert_eq!(shown_negative, "−0,01");
+        assert!(money_is_negative(&shown_negative));
+
+        let legacy_tiny_negative = MoneyDisplay::new(Precision::Thousandths, false).fmt_money(-0.0004);
+        assert_eq!(legacy_tiny_negative, "0,000");
+        assert!(!money_is_negative(&legacy_tiny_negative));
+        assert!(money_is_negative("−0,001"));
+    }
+
+    #[test]
+    fn plus_prefix_is_not_shown_for_money_rounded_to_zero() {
+        assert_eq!(money_with_display_plus("0,00"), "0,00");
+        assert_eq!(money_with_display_plus("0,000"), "0,000");
+        assert_eq!(money_with_display_plus("0,00000"), "0,00000");
+        assert_eq!(money_with_display_plus("0,01"), "+0,01");
+        assert_eq!(money_with_display_plus("1 234,56"), "+1 234,56");
+        let tiny_deduction = MoneyDisplay::new(Precision::HundredThousandths, true).fmt_money(0.003);
+        assert_eq!(tiny_deduction, "0,00");
+        assert_eq!(money_with_display_plus(&tiny_deduction), "0,00");
+        let visible_deduction = MoneyDisplay::new(Precision::HundredThousandths, true).fmt_money(0.006);
+        assert_eq!(visible_deduction, "0,01");
+        assert_eq!(money_with_display_plus(&visible_deduction), "+0,01");
     }
 }

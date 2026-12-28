@@ -288,6 +288,10 @@ pub struct AppState {
     /// Global rounding precision for all terminal results.
     #[serde(default)]
     pub precision: Precision,
+    /// Presentation-only opt-in: show monetary values to hundredths without
+    /// changing `precision`, calculations or any persisted monetary inputs.
+    #[serde(default)]
+    pub show_money_in_hundredths: bool,
 }
 impl Default for AppState {
     fn default() -> Self {
@@ -301,6 +305,7 @@ impl Default for AppState {
             tax: TaxSettings::default(),
             average_norms: BTreeMap::new(),
             precision: Precision::default(),
+            show_money_in_hundredths: false,
         }
     }
 }

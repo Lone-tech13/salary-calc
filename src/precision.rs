@@ -79,17 +79,18 @@ pub fn decimal_signed(text: &str) -> Option<Decimal> {
     decimal_from_clean(&clean_digits(trimmed), negative)
 }
 
-pub fn round_decimal(value: Decimal, precision: Precision) -> Decimal {
-    let rounded = value.round_dp_with_strategy(
-        precision.decimals(),
-        RoundingStrategy::MidpointAwayFromZero,
-    );
+fn round_places(value: Decimal, places: u32) -> Decimal {
+    let rounded = value.round_dp_with_strategy(places, RoundingStrategy::MidpointAwayFromZero);
     // Do not display a negative zero when a tiny negative value rounded away.
     if rounded.is_zero() {
         Decimal::ZERO
     } else {
         rounded
     }
+}
+
+pub fn round_decimal(value: Decimal, precision: Precision) -> Decimal {
+    round_places(value, precision.decimals())
 }
 
 /// Round a guard-precision computed value once, on its way to `Stats`.
@@ -144,12 +145,7 @@ fn group_integer(integer: &str) -> String {
     chunks.join(" ")
 }
 
-/// Exact terminal money string with exactly `precision.decimals()` digits
-/// after the decimal comma. Grouping uses ordinary spaces and the minus is the
-/// same Unicode minus as the rest of the ledger.
-pub fn fmt_decimal_money(value: Decimal, precision: Precision) -> String {
-    let places = precision.decimals() as usize;
-    let rounded = round_decimal(value, precision);
+fn fmt_rounded_money(rounded: Decimal, places: usize) -> String {
     let negative = rounded.is_sign_negative() && !rounded.is_zero();
     let plain = fixed_plain(rounded.abs(), places);
     let (integer, fraction) = plain.split_once('.').unwrap_or((&plain, ""));
@@ -157,9 +153,54 @@ pub fn fmt_decimal_money(value: Decimal, precision: Precision) -> String {
     format!("{sign}{},{fraction}", group_integer(integer))
 }
 
+/// Exact terminal money string with exactly `precision.decimals()` digits
+/// after the decimal comma. Grouping uses ordinary spaces and the minus is the
+/// same Unicode minus as the rest of the ledger.
+#[cfg(test)]
+pub fn fmt_decimal_money(value: Decimal, precision: Precision) -> String {
+    let places = precision.decimals() as usize;
+    let rounded = round_decimal(value, precision);
+    fmt_rounded_money(rounded, places)
+}
+
+#[cfg(test)]
 pub fn fmt_money(value: f64, precision: Precision) -> String {
     let decimal = from_f64(value).unwrap_or(Decimal::ZERO);
     fmt_decimal_money(decimal, precision)
+}
+
+/// Presentation-only choice for monetary values. The configured precision is
+/// always applied first; the optional hundredths view rounds that existing
+/// result once more for the screen and never feeds back into storage or math.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct MoneyDisplay {
+    calculated: Precision,
+    hundredths: bool,
+}
+
+impl MoneyDisplay {
+    pub const fn new(calculated: Precision, hundredths: bool) -> Self {
+        Self { calculated, hundredths }
+    }
+
+    fn rounded(self, value: Decimal) -> Decimal {
+        let configured = round_decimal(value, self.calculated);
+        if self.hundredths {
+            round_places(configured, 2)
+        } else {
+            configured
+        }
+    }
+
+    pub fn fmt_decimal(self, value: Decimal) -> String {
+        let places = if self.hundredths { 2 } else { self.calculated.decimals() as usize };
+        fmt_rounded_money(self.rounded(value), places)
+    }
+
+    pub fn fmt_money(self, value: f64) -> String {
+        let decimal = from_f64(value).unwrap_or(Decimal::ZERO);
+        self.fmt_decimal(decimal)
+    }
 }
 
 /// Hours are compact: at most the selected number of decimals and no trailing
@@ -283,6 +324,80 @@ mod tests {
         assert_eq!(fmt_money(1234567.89012, P5), "1 234 567,89012");
         assert_eq!(fmt_money(f64::NAN, P4), "0,0000");
         assert_eq!(fmt_money(f64::INFINITY, P4), "0,0000");
+    }
+
+    #[test]
+    fn money_display_off_keeps_the_existing_format_at_each_precision() {
+        for (precision, expected) in [
+            (P3, "2 387,312"),
+            (P4, "2 387,3123"),
+            (P5, "2 387,31235"),
+        ] {
+            let display = MoneyDisplay::new(precision, false);
+            assert_eq!(display.fmt_money(2387.312345), expected);
+            assert_eq!(display.fmt_money(-18.5), fmt_money(-18.5, precision));
+            assert_eq!(
+                display.fmt_decimal(Decimal::from_str_exact("-0.0000001").unwrap()),
+                fmt_decimal_money(Decimal::from_str_exact("-0.0000001").unwrap(), precision),
+            );
+        }
+    }
+
+    #[test]
+    fn money_display_hundredths_has_exactly_two_digits_grouping_and_no_negative_zero() {
+        let display = MoneyDisplay::new(P5, true);
+        for (value, expected) in [
+            ("1548", "1 548,00"),
+            ("2609.12", "2 609,12"),
+            ("-18.5", "−18,50"),
+            ("0", "0,00"),
+            ("-0", "0,00"),
+            ("-0.0049", "0,00"),
+            ("1234567.895", "1 234 567,90"),
+            ("999.995", "1 000,00"),
+            ("-999.995", "−1 000,00"),
+        ] {
+            let decimal = Decimal::from_str_exact(value).unwrap();
+            assert_eq!(display.fmt_decimal(decimal), expected, "{value}");
+        }
+        assert_eq!(display.fmt_money(2387.312345), "2 387,31");
+        assert_eq!(display.fmt_money(-18.5), "−18,50");
+        assert_eq!(display.fmt_money(f64::NAN), "0,00");
+        assert_eq!(display.fmt_money(f64::INFINITY), "0,00");
+    }
+
+    #[test]
+    fn money_display_hundredths_rounds_half_away_symmetrically() {
+        let display = MoneyDisplay::new(P5, true);
+        for (value, expected) in [
+            ("1.005", "1,01"),
+            ("-1.005", "−1,01"),
+            ("1.0049", "1,00"),
+            ("-1.0049", "−1,00"),
+            ("0.005", "0,01"),
+            ("-0.005", "−0,01"),
+        ] {
+            let decimal = Decimal::from_str_exact(value).unwrap();
+            assert_eq!(display.fmt_decimal(decimal), expected, "{value}");
+        }
+    }
+
+    #[test]
+    fn money_display_hundredths_rounds_the_configured_result_a_second_time() {
+        let raw = Decimal::from_str_exact("1.2449").unwrap();
+        assert_eq!(fmt_decimal_money(raw, P3), "1,245");
+        // Direct raw-to-hundredths rounding would produce 1,24. The display
+        // must instead show hundredths of the configured three-place result.
+        let display = MoneyDisplay::new(P3, true);
+        assert_eq!(display.fmt_decimal(raw), "1,25");
+        assert_eq!(MoneyDisplay::new(P3, false).fmt_decimal(raw), "1,245");
+
+        let negative = Decimal::from_str_exact("-1.2449").unwrap();
+        assert_eq!(display.fmt_decimal(negative), "−1,25");
+        let still_positive_tie = Decimal::from_str_exact("1.00504").unwrap();
+        assert_eq!(MoneyDisplay::new(P4, true).fmt_decimal(still_positive_tie), "1,01");
+        let saved_five_places = Decimal::from_str_exact("1.24499").unwrap();
+        assert_eq!(MoneyDisplay::new(P5, true).fmt_decimal(saved_five_places), "1,24");
     }
 
     #[test]

@@ -136,6 +136,7 @@ mod tests {
         state.current_year = 2031;
         state.average_norms.insert(2031, 168.25);
         state.precision = crate::models::Precision::HundredThousandths;
+        state.show_money_in_hundredths = true;
         let mut md = crate::models::MonthData::new_default();
         md.base_salary = "1200".into();
         md.gross_salary = "1600".into();
@@ -184,6 +185,7 @@ mod tests {
         month.remove("hours_basis");
         value.as_object_mut().unwrap().remove("average_norms");
         value.as_object_mut().unwrap().remove("precision");
+        value.as_object_mut().unwrap().remove("show_money_in_hundredths");
         let path = test_path("legacy");
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(&path, serde_json::to_string(&value).unwrap()).unwrap();
@@ -198,6 +200,7 @@ mod tests {
         assert_eq!(md.hours_basis, crate::models::HoursBasis::Actual);
         assert!(loaded.average_norms.is_empty());
         assert_eq!(loaded.precision, crate::models::Precision::TenThousandths);
+        assert!(!loaded.show_money_in_hundredths);
         assert!(md.overtime_hours.is_empty());
         assert!(md.days.values().all(|d| d.work_hours.is_none()));
         let schedule = loaded.schedule;
