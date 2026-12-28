@@ -168,6 +168,50 @@ pub enum HoursBasis {
     Average,
 }
 
+/// Decimal places used for every terminal money, rate and hour result.
+///
+/// The serde default is ten-thousandths so existing installations immediately
+/// use the precision requested for release 1.3.0.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+pub enum Precision {
+    Thousandths,
+    #[default]
+    TenThousandths,
+    HundredThousandths,
+}
+
+impl Precision {
+    pub const ALL: [Precision; 3] = [
+        Precision::Thousandths,
+        Precision::TenThousandths,
+        Precision::HundredThousandths,
+    ];
+
+    pub fn decimals(self) -> u32 {
+        match self {
+            Precision::Thousandths => 3,
+            Precision::TenThousandths => 4,
+            Precision::HundredThousandths => 5,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Precision::Thousandths => "Thousandths",
+            Precision::TenThousandths => "Ten-thousandths",
+            Precision::HundredThousandths => "Hundred-thousandths",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Precision::Thousandths => "3 decimal places · 2 387,312",
+            Precision::TenThousandths => "4 decimal places · 2 387,3123",
+            Precision::HundredThousandths => "5 decimal places · 2 387,31235",
+        }
+    }
+}
+
 impl HoursBasis {
     pub fn label(self) -> &'static str {
         match self {
@@ -241,6 +285,9 @@ pub struct AppState {
     /// User-supplied average monthly norms, keyed by calendar year.
     #[serde(default)]
     pub average_norms: BTreeMap<i32, f64>,
+    /// Global rounding precision for all terminal results.
+    #[serde(default)]
+    pub precision: Precision,
 }
 impl Default for AppState {
     fn default() -> Self {
@@ -253,6 +300,7 @@ impl Default for AppState {
             schedule: WorkSchedule::default(),
             tax: TaxSettings::default(),
             average_norms: BTreeMap::new(),
+            precision: Precision::default(),
         }
     }
 }

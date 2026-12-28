@@ -8,10 +8,12 @@ mod brand;
 mod calc;
 mod holidays;
 mod models;
+mod precision;
 mod settings;
 mod storage;
 
-use calc::{fmt_byr, fmt_hours, parse_money, parse_signed_money};
+use calc::{parse_money, parse_signed_money};
+use precision::{fmt_money as fmt_byr, fmt_hours};
 use brand::BrandButtonArtwork;
 
 const DAY_NAMES: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
@@ -75,6 +77,13 @@ fn rate_width_em(text: &str) -> f64 {
     }).sum()
 }
 
+/// Reciprocal width budget for a terminal amount inside its HUD. The gross and
+/// net value boxes are container-query containers, so longer five-decimal
+/// results scale down instead of being replaced by an ellipsis.
+fn amount_fit_inverse(text: &str) -> f64 {
+    1.43 / text.trim().chars().count().max(1) as f64
+}
+
 /// Amount input sanitizer: digits, separators, spaces and a single leading minus sign.
 fn sanitize_signed(s: String) -> String {
     let mut out = String::new();
@@ -93,11 +102,12 @@ fn sanitize_signed(s: String) -> String {
     out
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum ActiveWindow {
     None,
     Period,
     History,
+    Precision,
     Settings,
     Ndfl,
     Deduction,
@@ -204,12 +214,28 @@ fn toggle_simple(mut active: Signal<ActiveWindow>, target: ActiveWindow) {
     }
 }
 
-fn toggle_settings(mut active: Signal<ActiveWindow>) {
-    if active().is_settings() {
-        active.set(ActiveWindow::None);
+fn next_tax_window(current: ActiveWindow) -> ActiveWindow {
+    if current.is_settings() {
+        ActiveWindow::None
     } else {
-        active.set(ActiveWindow::Settings);
+        ActiveWindow::Settings
     }
+}
+
+fn next_precision_window(current: ActiveWindow) -> ActiveWindow {
+    if current == ActiveWindow::Precision {
+        ActiveWindow::None
+    } else {
+        ActiveWindow::Precision
+    }
+}
+
+fn toggle_settings(mut active: Signal<ActiveWindow>) {
+    active.set(next_tax_window(active()));
+}
+
+fn toggle_precision(mut active: Signal<ActiveWindow>) {
+    active.set(next_precision_window(active()));
 }
 
 fn reset_month_ui(
@@ -245,7 +271,8 @@ fn finish_hourly_edit(
     mut hourly_baseline: Signal<Option<f64>>,
     mut state: Signal<AppState>,
 ) {
-    if let Some(rate) = calc::parse_hourly_target(&hourly_draft()) {
+    let selected_precision = state.read().precision;
+    if let Some(rate) = precision::parse_hourly_target(&hourly_draft(), selected_precision) {
         state.write().current_mut().net_hourly_target = Some(rate);
     } else {
         let original = hourly_baseline();
@@ -297,7 +324,7 @@ fn select_hours_basis(state: &mut AppState, basis: HoursBasis) {
 /// Validate and save a manual norm for the displayed year. Applying a norm is
 /// an explicit choice of the average-hours basis for the displayed month.
 fn save_monthly_norm(state: &mut AppState, text: &str) -> Result<(), &'static str> {
-    let Some(hours) = calc::parse_monthly_norm(text) else {
+    let Some(hours) = precision::parse_monthly_norm(text, state.precision) else {
         return Err(MONTHLY_NORM_ERROR);
     };
     let year = state.current_year;
@@ -371,13 +398,15 @@ fn App() -> Element {
     let mut day_editor = use_signal(|| None::<DayDraft>);
 
     let s = state();
+    let precision = s.precision;
     let current = displayed_month(&s);
     let stats = calc::compute(&s);
-    let average_norm = calc::resolve_average_norm(
+    let average_norm = calc::resolve_average_norm_with_precision(
         s.current_year,
         &s.months,
         &s.schedule,
         &s.average_norms,
+        precision,
     );
     let hours_basis = current.hours_basis;
     let rate = current.overtime_preset.value(current.overtime_custom);
@@ -401,7 +430,7 @@ fn App() -> Element {
     };
     let open = active();
     let d = draft();
-    let overtime_value = overtime_draft().unwrap_or_else(|| fmt_hours(stats.overtime_hours));
+    let overtime_value = overtime_draft().unwrap_or_else(|| fmt_hours(stats.overtime_hours, precision));
     let payments = current.payments.clone();
     let month_number = Month::ALL.iter().position(|month| *month == s.current_month).map(|index| index + 1).unwrap_or(1);
     let month_code = format!("{month_number:02}");
@@ -421,13 +450,19 @@ fn App() -> Element {
     };
     let hourly_edit_start = hourly_target.unwrap_or(stats.net_hourly_rate);
     let gross_calculated_display = if stats.gross_derived {
-        fmt_byr(stats.gross)
+        fmt_byr(stats.gross, precision)
     } else {
         "—".to_string()
     };
-    let hours_value = fmt_hours(stats.working_hours);
-    let actual_hours_value = fmt_hours(stats.actual_working_hours);
-    let average_hours_value = fmt_hours(average_norm.monthly_hours);
+    let gross_calculated_style = format!(
+        "--value-inv: {:.5};",
+        amount_fit_inverse(&gross_calculated_display),
+    );
+    let net_display = fmt_byr(stats.net, precision);
+    let net_value_style = format!("--value-inv: {:.5};", amount_fit_inverse(&net_display));
+    let hours_value = fmt_hours(stats.working_hours, precision);
+    let actual_hours_value = fmt_hours(stats.actual_working_hours, precision);
+    let average_hours_value = fmt_hours(average_norm.monthly_hours, precision);
     let hours_aria_label = match hours_basis {
         HoursBasis::Average => format!(
             "Working hours: average monthly norm, {hours_value} hours. Change hours basis"
@@ -440,7 +475,7 @@ fn App() -> Element {
     let average_source_label = match average_norm.source {
         calc::AverageNormSource::Auto => format!(
             "AUTO · {} h planned for {} ÷ 12",
-            fmt_hours(average_norm.annual_hours),
+            fmt_hours(average_norm.annual_hours, precision),
             s.current_year
         ),
         calc::AverageNormSource::Custom => {
@@ -534,11 +569,11 @@ fn App() -> Element {
                 }
                 button {
                     r#type: "button",
-                    class: if open.is_settings() { "icon-btn settings active" } else { "icon-btn settings" },
-                    aria_label: "Additional settings",
-                    title: "Additional settings",
-                    aria_expanded: if open.is_settings() { "true" } else { "false" },
-                    onclick: move |_| toggle_settings(active),
+                    class: if open == ActiveWindow::Precision { "icon-btn settings active" } else { "icon-btn settings" },
+                    aria_label: "Rounding precision",
+                    title: "Rounding precision",
+                    aria_expanded: if open == ActiveWindow::Precision { "true" } else { "false" },
+                    onclick: move |_| toggle_precision(active),
                     span { class: "icon-frame",
                         svg {
                             class: "icon",
@@ -608,6 +643,7 @@ fn App() -> Element {
                                 span { class: "inner",
                                     if hourly_target_active {
                                         span { class: "value calculated",
+                                            style: "{gross_calculated_style}",
                                             aria_label: "Gross amount, calculated from hourly rate",
                                             "{gross_calculated_display}"
                                         }
@@ -632,7 +668,7 @@ fn App() -> Element {
                             div { class: "hud",
                                 i { class: "cap" }
                                 span { class: "inner",
-                                    span { class: "{net_value_class}", "{fmt_byr(stats.net)}" }
+                                    span { class: "{net_value_class}", style: "{net_value_style}", "{net_display}" }
                                 }
                             }
                         }
@@ -814,48 +850,72 @@ fn App() -> Element {
                         i { class: "cap-end" }
                         i { class: "bottom-notch" }
                         div { class: "summary-inner",
-                            div { class: "stat-row hero hourly-row",
-                                span { class: "k",
+                            div {
+                                class: "stat-row hero hourly-row pay-row",
+                                role: "group",
+                                aria_label: format!(
+                                    "Hourly pay. Gross {} BYN. Net {} BYN.{}",
+                                    fmt_byr(stats.gross_hourly_rate, precision),
+                                    fmt_byr(hourly_display, precision),
+                                    if hourly_target_active { " Net is the editable target." } else { "" },
+                                ),
+                                span { class: "k pay-label",
                                     i { class: "bar" }
-                                    "NET HOURLY RATE"
+                                    "HOURLY PAY"
                                     if hourly_target_active {
                                         span { class: "mode-tag", "TARGET" }
                                     }
                                 }
-                                if hourly_editing {
-                                    span { class: "v hourly-rate-editor",
-                                        input { r#type: "text", inputmode: "decimal",
-                                            class: "hourly-rate-input",
-                                            aria_label: "Net hourly rate per hour",
-                                            value: "{hourly_draft_text}",
-                                            autofocus: true,
-                                            oninput: move |e| {
-                                                let text = sanitize(e.value());
-                                                hourly_draft.set(text.clone());
-                                                if let Some(rate) = calc::parse_hourly_target(&text) {
-                                                    state.write().current_mut().net_hourly_target = Some(rate);
-                                                }
-                                            },
-                                            onkeydown: move |event| match event.key() {
-                                                Key::Enter => finish_hourly_edit(edit_hourly, hourly_draft, hourly_baseline, state),
-                                                Key::Escape => cancel_hourly_edit(edit_hourly, hourly_draft, hourly_baseline, state),
-                                                _ => {}
-                                            },
-                                            onblur: move |_| finish_hourly_edit(edit_hourly, hourly_draft, hourly_baseline, state),
-                                        }
+                                span { class: "v pay-pair hourly-pay-pair",
+                                    span { class: "pay-part pay-gross",
+                                        span { class: "pay-kind", "GROSS" }
+                                        span { class: "pay-number", "{fmt_byr(stats.gross_hourly_rate, precision)}" }
                                         span { class: "unit", "BYN" }
                                     }
-                                } else {
-                                    button { r#type: "button", class: "v hourly-rate-btn",
-                                        aria_label: format!("Edit net hourly rate, current {}", fmt_byr(hourly_display)),
-                                        aria_expanded: if hourly_target_active { "true" } else { "false" },
-                                        onclick: move |_| {
-                                            hourly_baseline.set(hourly_target);
-                                            hourly_draft.set(format!("{hourly_edit_start:.2}"));
-                                            edit_hourly.set(true);
-                                        },
-                                        "{fmt_byr(hourly_display)}"
-                                        span { class: "unit", "BYN" }
+                                    span { class: "pay-net-wrap",
+                                        span { class: "pay-slash", aria_hidden: "true", "/" }
+                                        if hourly_editing {
+                                            span { class: "pay-part pay-net hourly-rate-editor",
+                                                span { class: "pay-kind", "NET" }
+                                                input { r#type: "text", inputmode: "decimal",
+                                                    class: "hourly-rate-input",
+                                                    aria_label: "Net hourly rate per hour",
+                                                    value: "{hourly_draft_text}",
+                                                    autofocus: true,
+                                                    oninput: move |e| {
+                                                        let text = sanitize(e.value());
+                                                        hourly_draft.set(text.clone());
+                                                        if let Some(rate) = precision::parse_hourly_target(&text, precision) {
+                                                            state.write().current_mut().net_hourly_target = Some(rate);
+                                                        }
+                                                    },
+                                                    onkeydown: move |event| match event.key() {
+                                                        Key::Enter => finish_hourly_edit(edit_hourly, hourly_draft, hourly_baseline, state),
+                                                        Key::Escape => cancel_hourly_edit(edit_hourly, hourly_draft, hourly_baseline, state),
+                                                        _ => {}
+                                                    },
+                                                    onblur: move |_| finish_hourly_edit(edit_hourly, hourly_draft, hourly_baseline, state),
+                                                }
+                                                span { class: "unit", "BYN" }
+                                            }
+                                        } else {
+                                            button { r#type: "button", class: "pay-part pay-net hourly-rate-btn",
+                                                aria_label: format!(
+                                                    "Edit net hourly rate, current {} BYN; gross hourly is {} BYN",
+                                                    fmt_byr(hourly_display, precision),
+                                                    fmt_byr(stats.gross_hourly_rate, precision),
+                                                ),
+                                                aria_expanded: if hourly_target_active { "true" } else { "false" },
+                                                onclick: move |_| {
+                                                    hourly_baseline.set(hourly_target);
+                                                    hourly_draft.set(precision::edit_hours(hourly_edit_start, precision));
+                                                    edit_hourly.set(true);
+                                                },
+                                                span { class: "pay-kind", "NET" }
+                                                span { class: "pay-number", "{fmt_byr(hourly_display, precision)}" }
+                                                span { class: "unit", "BYN" }
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -901,40 +961,63 @@ fn App() -> Element {
                             div { class: "stat-row",
                                 span { class: "k", "OVERTIME" }
                                 span { class: "v",
-                                    "{fmt_hours(stats.overtime_hours)} h "
+                                    "{fmt_hours(stats.overtime_hours, precision)} h "
                                     span { class: "mult", "× {rate}" }
                                 }
                             }
-                            StatRow { k: "Overtime pay", v: format!("{} BYN", fmt_byr(stats.overtime_pay)),
-                                tone: if stats.overtime_pay > 0.0 { "pos".to_string() } else { String::new() } }
-                            StatRow { k: "Total hours", v: format!("{} h", fmt_hours(stats.total_hours)) }
+                            div {
+                                class: "stat-row overtime-pay-row pay-row",
+                                role: "group",
+                                aria_label: format!(
+                                    "Overtime pay. Gross {} BYN. Net {} BYN.",
+                                    fmt_byr(stats.overtime_pay, precision),
+                                    fmt_byr(stats.net_overtime_pay, precision),
+                                ),
+                                span { class: "k pay-label", "OVERTIME PAY" }
+                                span { class: "v pay-pair overtime-pay-pair",
+                                    span { class: "pay-part pay-gross",
+                                        span { class: "pay-kind", "GROSS" }
+                                        span { class: "pay-number", "{fmt_byr(stats.overtime_pay, precision)}" }
+                                        span { class: "unit", "BYN" }
+                                    }
+                                    span { class: "pay-net-wrap",
+                                        span { class: "pay-slash", aria_hidden: "true", "/" }
+                                        span { class: "pay-part pay-net",
+                                            span { class: "pay-kind", "NET" }
+                                            span { class: "pay-number", "{fmt_byr(stats.net_overtime_pay, precision)}" }
+                                            span { class: "unit", "BYN" }
+                                        }
+                                    }
+                                }
+                            }
+                            StatRow { k: "Total hours", v: format!("{} h", fmt_hours(stats.total_hours, precision)) }
                             if s.tax.ndfl_enabled || s.tax.fszn_enabled || s.tax.union_enabled || stats.payments_tax > 0.0 {
                                 div { class: "stats-sep" }
                             }
                             if s.tax.ndfl_enabled {
                                 StatRow { k: "NDFL",
                                     percent: Some(calc::fmt_percent(s.tax.ndfl_rate)),
-                                    v: fmt_byr(-stats.ndfl), accent: true }
+                                    v: fmt_byr(-stats.ndfl, precision), accent: true }
                             }
                             if s.tax.fszn_enabled {
                                 StatRow { k: "FSZN",
                                     percent: Some(calc::fmt_percent(s.tax.fszn_rate)),
-                                    v: fmt_byr(-stats.fszen), accent: true }
+                                    v: fmt_byr(-stats.fszen, precision), accent: true }
                             }
                             if s.tax.union_enabled {
                                 StatRow { k: "Trade union",
                                     percent: Some(calc::fmt_percent(s.tax.union_rate)),
-                                    v: fmt_byr(-stats.union), accent: true }
+                                    v: fmt_byr(-stats.union, precision), accent: true }
                             }
                             if stats.payments_tax > 0.0 {
                                 // Payment amounts already live inside the entered Gross;
                                 // only their additional withholding is a separate NET deduction.
                                 StatRow { k: "Other payments tax",
                                     percent: payments_tax_percent,
-                                    v: fmt_byr(-stats.payments_tax), accent: true }
+                                    v: fmt_byr(-stats.payments_tax, precision), accent: true }
                             }
                             if stats.deduction > 0.0 && s.tax.ndfl_enabled {
-                                StatRow { k: "Deduction", v: format!("+{}", fmt_byr(stats.deduction)), dim: true }
+                                StatRow { k: "Deduction", v: format!("+{}", fmt_byr(stats.deduction, precision)), dim: true }
                             }
                         }
                     }
@@ -1081,7 +1164,7 @@ fn App() -> Element {
                     if edit_norm() {
                         div { class: "norm-editor", role: "group", aria_label: "Manual monthly norm for {s.current_year}",
                             div { class: "hint norm-editor-hint",
-                                "Manual average norm for {s.current_year}. Use hours from 0.01 to 744; the value is saved to hundredths."
+                                "Manual average norm for {s.current_year}. Use hours from 0.01 to 744; saved to {precision.decimals()} decimal places."
                             }
                             div { class: "field small norm-field",
                                 span { class: "field-prefix", "Hours / month" }
@@ -1089,7 +1172,7 @@ fn App() -> Element {
                                     r#type: "text",
                                     inputmode: "decimal",
                                     placeholder: "168",
-                                    maxlength: "8",
+                                    maxlength: "12",
                                     aria_label: "Average monthly norm for {s.current_year}, hours",
                                     value: "{norm_draft()}",
                                     autofocus: true,
@@ -1131,7 +1214,7 @@ fn App() -> Element {
                                 aria_label: "Edit manual average norm for {s.current_year}",
                                 onclick: move |_| {
                                     let initial = if average_norm.monthly_hours > 0.0 {
-                                        fmt_hours(average_norm.monthly_hours)
+                                        fmt_hours(average_norm.monthly_hours, precision)
                                     } else {
                                         String::new()
                                     };
@@ -1213,8 +1296,8 @@ fn App() -> Element {
                                 {
                                     let dd = *d;
                                     let cls = if dd.is_working() { "ts-cell working" } else { "ts-cell weekend" };
-                                    let hours = if dd.work_hours > 0.0 { format!("{} h", fmt_hours(dd.work_hours)) } else { String::new() };
-                                    let ot = if dd.overtime_hours > 0.0 { format!("+{}", fmt_hours(dd.overtime_hours)) } else { String::new() };
+                                    let hours = if dd.work_hours > 0.0 { format!("{} h", fmt_hours(dd.work_hours, precision)) } else { String::new() };
+                                    let ot = if dd.overtime_hours > 0.0 { format!("+{}", fmt_hours(dd.overtime_hours, precision)) } else { String::new() };
                                     rsx! {
                                         button {
                                             r#type: "button",
@@ -1223,8 +1306,8 @@ fn App() -> Element {
                                             onclick: move |_| {
                                                 day_editor.set(Some(DayDraft {
                                                     day: dd.day,
-                                                    work: fmt_hours(dd.work_hours),
-                                                    overtime: fmt_hours(dd.overtime_hours),
+                                                    work: fmt_hours(dd.work_hours, precision),
+                                                    overtime: fmt_hours(dd.overtime_hours, precision),
                                                 }));
                                             },
                                             span { class: "ts-day", "{dd.day}" }
@@ -1238,8 +1321,8 @@ fn App() -> Element {
                             }
                         }
                         div { class: "ts-summary",
-                            div { span { "Working hours" } span { "{fmt_hours(total_work)} h" } }
-                            div { span { "Overtime" } span { "{fmt_hours(total_ot)} h" } }
+                            div { span { "Working hours" } span { "{fmt_hours(total_work, precision)} h" } }
+                            div { span { "Overtime" } span { "{fmt_hours(total_ot, precision)} h" } }
                         }
                     }
                 }
@@ -1319,14 +1402,14 @@ fn App() -> Element {
                             for (key, data) in entries.into_iter().rev() {
                                 {
                                     let (year, month) = AppState::parse_key(&key);
-                                    let average = calc::resolve_average_norm(year, &s.months, &s.schedule, &s.average_norms);
-                                    let stats = calc::compute_for(&data, month, year, &s.schedule, &s.tax, average.monthly_hours);
+                                    let average = calc::resolve_average_norm_with_precision(year, &s.months, &s.schedule, &s.average_norms, precision);
+                                    let stats = calc::compute_for_precision(&data, month, year, &s.schedule, &s.tax, average.monthly_hours, precision);
                                     let is_current = s.current_year == year && s.current_month == month;
                                     let key_click = key.clone();
                                     let net_class = if stats.net < 0.0 { "hist-v accent negative" } else { "hist-v accent" };
                                     let hours_meta = match data.hours_basis {
-                                        HoursBasis::Average => format!("avg {} h", fmt_hours(stats.working_hours)),
-                                        HoursBasis::Actual => format!("{} h", fmt_hours(stats.working_hours)),
+                                        HoursBasis::Average => format!("avg {} h", fmt_hours(stats.working_hours, precision)),
+                                        HoursBasis::Actual => format!("{} h", fmt_hours(stats.working_hours, precision)),
                                     };
                                     rsx! {
                                         div {
@@ -1344,17 +1427,17 @@ fn App() -> Element {
                                             div { class: "hist-body",
                                                 div { class: "hist-kv",
                                                     span { class: "hist-k", "GROSS" }
-                                                    span { class: "hist-v", "{fmt_byr(stats.gross)}" }
+                                                    span { class: "hist-v", "{fmt_byr(stats.gross, precision)}" }
                                                 }
                                                 div { class: "hist-kv",
                                                     span { class: "hist-k", "NET" }
-                                                    span { class: "{net_class}", "{fmt_byr(stats.net)}" }
+                                                    span { class: "{net_class}", "{fmt_byr(stats.net, precision)}" }
                                                 }
                                             }
                                             div { class: "hist-meta",
                                                 "{stats.working_days} days · {hours_meta}"
                                                 if stats.overtime_hours > 0.0 {
-                                                    " · overtime {fmt_hours(stats.overtime_hours)} h × {stats.overtime_rate}×"
+                                                    " · overtime {fmt_hours(stats.overtime_hours, precision)} h × {stats.overtime_rate}×"
                                                 }
                                             }
                                         }
@@ -1445,7 +1528,7 @@ fn App() -> Element {
                                             if !p.name.trim().is_empty() {
                                                 span { class: "payment-title", "{p.name}" }
                                             }
-                                            span { class: "{amount_class}", "{fmt_byr(amount)} BYN" }
+                                            span { class: "{amount_class}", "{fmt_byr(amount, precision)} BYN" }
                                         }
                                         button {
                                             r#type: "button",
@@ -1681,6 +1764,44 @@ fn App() -> Element {
             }
         }
 
+        if open == ActiveWindow::Precision {
+            Modal {
+                title: "Rounding precision",
+                on_close: move |_| active.set(ActiveWindow::None),
+                on_apply: move |_| {},
+
+                div { class: "hint",
+                    "Choose how many digits after the decimal comma are kept in final results."
+                }
+                div { class: "preset-list precision-list", role: "radiogroup", aria_label: "Rounding precision",
+                    for option in Precision::ALL {
+                        button {
+                            r#type: "button",
+                            role: "radio",
+                            aria_checked: if precision == option { "true" } else { "false" },
+                            class: if precision == option { "preset-row precision-row active" } else { "preset-row precision-row" },
+                            onclick: move |_| {
+                                state.write().precision = option;
+                            },
+                            span { class: "precision-copy",
+                                span { class: "preset-name", "{option.label()}" }
+                                span { class: "precision-desc", "{option.description()}" }
+                            }
+                            if precision == option {
+                                span { class: "preset-check", aria_hidden: "true", "✓" }
+                            }
+                        }
+                    }
+                }
+                div { class: "hint",
+                    "Applies to every month, hourly rate, tax and norm. The selected precision is saved immediately."
+                }
+                div { class: "hint precision-note",
+                    "Intermediate calculations keep their guard digits. Entered norms and targets are rounded to the selected places."
+                }
+            }
+        }
+
         if open == ActiveWindow::Settings {
             Modal {
                 title: "Additional settings",
@@ -1787,7 +1908,7 @@ fn App() -> Element {
                         oninput: move |e| draft.write().tax.base_value = parse_money(&e.value()) }
                     span { class: "unit", "BYN" }
                 }
-                div { class: "hint", "Deduction = base value × 4.8 = {fmt_byr(d.tax.base_value * 4.8)}" }
+                div { class: "hint", "Deduction = base value × 4.8 = {fmt_byr(d.tax.base_value * 4.8, precision)}" }
             }
         }
 
@@ -2176,7 +2297,7 @@ mod tests {
         }
 
         assert_eq!(save_monthly_norm(&mut state, " 168,256 "), Ok(()));
-        assert_eq!(state.average_norms.get(&2031), Some(&168.26));
+        assert_eq!(state.average_norms.get(&2031), Some(&168.256));
         assert_eq!(state.average_norms.get(&2032), Some(&171.0));
         let md = state.current_ref().unwrap();
         assert_eq!(md.hours_basis, HoursBasis::Average);
@@ -2219,7 +2340,7 @@ mod tests {
         );
         assert_eq!(displayed.hours_basis, HoursBasis::Average);
         assert_eq!(stats.working_hours, norm.monthly_hours);
-        assert_eq!(stats.working_hours, 169.33);
+        assert_eq!(stats.working_hours, 169.3333);
         assert_eq!(stats.actual_working_hours, 176.0);
 
         // The display snapshot remains unsaved, while an explicit choice is
@@ -2249,5 +2370,60 @@ mod tests {
         assert_eq!(format!("{BRAND_LEFT} / {BRAND_RIGHT}"), "SALARY / COLLECTOR");
         let css = include_str!("../assets/automata.css");
         assert!(css.contains("font-size: clamp(15px, 4.85vw, 19px);"));
+    }
+
+    #[test]
+    fn gear_and_taxes_open_independent_windows_and_active_states_do_not_mix() {
+        assert_eq!(next_precision_window(ActiveWindow::None), ActiveWindow::Precision);
+        assert_eq!(next_precision_window(ActiveWindow::Settings), ActiveWindow::Precision);
+        assert_eq!(next_precision_window(ActiveWindow::Ndfl), ActiveWindow::Precision);
+        assert_eq!(next_precision_window(ActiveWindow::Precision), ActiveWindow::None);
+
+        assert_eq!(next_tax_window(ActiveWindow::None), ActiveWindow::Settings);
+        assert_eq!(next_tax_window(ActiveWindow::Precision), ActiveWindow::Settings);
+        assert_eq!(next_tax_window(ActiveWindow::Settings), ActiveWindow::None);
+        assert_eq!(next_tax_window(ActiveWindow::Ndfl), ActiveWindow::None);
+
+        assert!(!ActiveWindow::Precision.is_settings());
+        assert!(ActiveWindow::Settings.is_settings());
+        assert!(ActiveWindow::Presets.is_settings());
+    }
+
+    #[test]
+    fn pay_pair_has_distinct_gross_net_slash_and_touch_styles() {
+        let css = include_str!("../assets/automata.css");
+        let rule = |selector: &str| {
+            let marker = format!("{selector} {{");
+            let start = css.find(&marker).unwrap_or_else(|| panic!("missing rule {selector}"));
+            let rest = &css[start..];
+            let end = rest.find('}').unwrap_or_else(|| panic!("unterminated rule {selector}"));
+            &rest[..end]
+        };
+        assert!(rule(".pay-gross").contains("color: var(--automata-accent);"));
+        assert!(rule(".pay-net").contains("color: var(--automata-positive);"));
+        assert!(rule(".pay-slash").contains("rgba(241, 241, 243, 0.38)"));
+        assert!(rule(".stat-row.pay-row").contains("min-height: 44px;"));
+        assert!(rule(".stat-row .v.pay-pair").contains("flex-wrap: wrap;"));
+        assert!(rule(".stat-row.hero .v.hourly-pay-pair").contains("clamp("));
+        assert!(rule(".hourly-rate-btn").contains("min-width: 44px;"));
+        assert!(rule(".hourly-rate-btn").contains("min-height: 44px;"));
+        assert!(css.contains(".stat-row.hero.pay-row"));
+        assert!(css.contains(".precision-row.active .precision-desc"));
+    }
+
+    #[test]
+    fn long_terminal_amounts_shrink_inside_the_hud_instead_of_being_lost() {
+        let short = amount_fit_inverse("3 033,8605");
+        let five = amount_fit_inverse("3 033,86047");
+        let larger = amount_fit_inverse("12 345,67890");
+        assert!(short < 0.15 && short > 0.13);
+        assert!(five < short);
+        assert!(short / five > 1.09);
+        assert!(larger < five);
+        assert!(amount_fit_inverse("").is_finite());
+        let css = include_str!("../assets/automata.css");
+        assert!(css.contains("calc(100cqw * var(--value-inv, 0.15))"));
+        let gross_inner = css.find(".gross .hud > .inner {").unwrap();
+        assert!(css[gross_inner..gross_inner + 300].contains("container-type: inline-size;"));
     }
 }

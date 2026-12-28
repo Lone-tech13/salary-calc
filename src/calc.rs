@@ -1,10 +1,11 @@
 use chrono::{Datelike, NaiveDate, Weekday};
 use std::collections::BTreeMap;
 use crate::models::{
-    AppState, DayEntry, HoursBasis, Month, MonthData, Payment, PaymentFrequency, TaxSettings,
-    WorkSchedule,
+    AppState, DayEntry, HoursBasis, Month, MonthData, Payment, PaymentFrequency, Precision,
+    TaxSettings, WorkSchedule,
 };
 use crate::holidays;
+use crate::precision::{self, terminal};
 
 pub struct Stats {
     /// Manually entered total gross. It already includes Base salary and Other payments.
@@ -39,6 +40,10 @@ pub struct Stats {
     pub hours_net_pool: f64,
     /// Take-home pay for one regular hour, excluding Base and Other payments.
     pub net_hourly_rate: f64,
+    /// Gross pay for one regular hour, before withholding.
+    pub gross_hourly_rate: f64,
+    /// After-tax reference share of the entered Gross attributable to overtime.
+    pub net_overtime_pay: f64,
     /// Other payments before taxes.
     #[allow(dead_code)]
     pub payments_gross: f64,
@@ -72,23 +77,17 @@ pub struct AverageNorm {
 }
 
 pub fn parse_money(text: &str) -> f64 {
-    let cleaned: String = text.chars()
-        .filter(|c| c.is_ascii_digit() || *c == '.' || *c == ',')
-        .collect();
-    cleaned.replace(',', ".").trim_end_matches('.').parse().unwrap_or(0.0)
+    use rust_decimal::prelude::ToPrimitive;
+    precision::decimal_unsigned(text).and_then(|value| value.to_f64()).unwrap_or(0.0)
 }
 
 /// Money parser that keeps a leading minus sign (used for other payments / fines).
 pub fn parse_signed_money(text: &str) -> f64 {
-    let trimmed = text.trim();
-    let negative = trimmed.starts_with('-') || trimmed.starts_with('−') || trimmed.starts_with('–');
-    let cleaned: String = trimmed.chars()
-        .filter(|c| c.is_ascii_digit() || *c == '.' || *c == ',')
-        .collect();
-    let value: f64 = cleaned.replace(',', ".").trim_end_matches('.').parse().unwrap_or(0.0);
-    if negative && value != 0.0 { -value } else { value }
+    use rust_decimal::prelude::ToPrimitive;
+    precision::decimal_signed(text).and_then(|value| value.to_f64()).unwrap_or(0.0)
 }
 
+#[cfg(test)]
 pub fn fmt_byr(v: f64) -> String {
     let neg = v < 0.0;
     let s = format!("{:.2}", v.abs());
@@ -107,6 +106,7 @@ pub fn fmt_byr(v: f64) -> String {
 }
 
 /// Compact hour formatting: up to two decimals, no trailing zeros.
+#[cfg(test)]
 pub fn fmt_hours(v: f64) -> String {
     let rounded = (v * 100.0).round() / 100.0;
     if !rounded.is_finite() { return "0".to_string(); }
@@ -138,6 +138,7 @@ pub fn fmt_percent(rate: f64) -> String {
 
 /// Parse an editable hourly target. Only a finite positive amount is accepted,
 /// normalized to cents so the displayed rate matches what was entered.
+#[cfg(test)]
 pub fn parse_hourly_target(text: &str) -> Option<f64> {
     if !text.chars().all(|c| c.is_ascii_digit() || matches!(c, '.' | ',' | ' ' | '\t' | '\n' | '\r')) {
         return None;
@@ -154,6 +155,7 @@ pub fn parse_hourly_target(text: &str) -> Option<f64> {
     }
 }
 
+#[cfg(test)]
 fn normalize_monthly_norm(value: f64) -> Option<f64> {
     if !value.is_finite() || value <= 0.0 {
         return None;
@@ -169,6 +171,7 @@ fn normalize_monthly_norm(value: f64) -> Option<f64> {
 /// Parse a manual average monthly norm in hours. Accepts the same decimal
 /// separators as other numeric inputs and normalizes to hundredths of an hour.
 /// A monthly average cannot exceed 31 days × 24 hours.
+#[cfg(test)]
 pub fn parse_monthly_norm(text: &str) -> Option<f64> {
     if !text.chars().all(|c| c.is_ascii_digit() || matches!(c, '.' | ',' | ' ' | '\t' | '\n' | '\r')) {
         return None;
@@ -239,11 +242,12 @@ pub fn month_days(md: &MonthData, month: Month, year: i32, schedule: &WorkSchedu
 /// timesheet overrides and overtime are deliberately excluded: they describe
 /// an actual month, not its planned norm. The displayed, rounded value is the
 /// one supplied to calculations.
-pub fn resolve_average_norm(
+pub fn resolve_average_norm_with_precision(
     year: i32,
     months: &BTreeMap<String, MonthData>,
     schedule: &WorkSchedule,
     overrides: &BTreeMap<i32, f64>,
+    precision: Precision,
 ) -> AverageNorm {
     let annual_hours: f64 = Month::ALL
         .iter()
@@ -258,8 +262,9 @@ pub fn resolve_average_norm(
                 .sum::<f64>()
         })
         .sum();
-    let auto_monthly_hours = round2(annual_hours / 12.0);
-    let custom = overrides.get(&year).copied().and_then(normalize_monthly_norm);
+    let auto_monthly_hours = terminal(annual_hours / 12.0, precision);
+    let custom = overrides.get(&year).copied().map(|value| terminal(value, precision));
+    let custom = custom.filter(|value| value.is_finite() && (0.01..=744.0).contains(value));
     match custom {
         Some(monthly_hours) => AverageNorm {
             annual_hours,
@@ -274,6 +279,16 @@ pub fn resolve_average_norm(
             source: AverageNormSource::Auto,
         },
     }
+}
+
+#[cfg(test)]
+pub fn resolve_average_norm(
+    year: i32,
+    months: &BTreeMap<String, MonthData>,
+    schedule: &WorkSchedule,
+    overrides: &BTreeMap<i32, f64>,
+) -> AverageNorm {
+    resolve_average_norm_with_precision(year, months, schedule, overrides, Precision::TenThousandths)
 }
 
 /// Weekday index of the first day of the month (0 = Monday).
@@ -308,13 +323,14 @@ pub fn payment_occurrences(p: &Payment, days: &[DayInfo], days_in_month: u8) -> 
 }
 
 /// Aggregate all enabled other payments of the month, including their flat-rate taxes.
-pub fn compute_payments(
+pub fn compute_payments_with_precision(
     md: &MonthData, days: &[DayInfo], days_in_month: u8, tax: &TaxSettings,
+    precision: Precision,
 ) -> PaymentsBreakdown {
     let mut out = PaymentsBreakdown::default();
     for p in &md.payments {
         if !p.enabled { continue; }
-        let amount = parse_signed_money(&p.amount);
+        let amount = terminal(parse_signed_money(&p.amount), precision);
         if amount == 0.0 { continue; }
         let occurrences = payment_occurrences(p, days, days_in_month) as f64;
         if occurrences <= 0.0 { continue; }
@@ -337,6 +353,13 @@ pub fn compute_payments(
         out.net += gross - ndfl - fszn - union;
     }
     out
+}
+
+#[cfg(test)]
+fn compute_payments(
+    md: &MonthData, days: &[DayInfo], days_in_month: u8, tax: &TaxSettings,
+) -> PaymentsBreakdown {
+    compute_payments_with_precision(md, days, days_in_month, tax, Precision::TenThousandths)
 }
 
 /// Flat percentage factor used only by the hours-only hourly-rate formula.
@@ -364,6 +387,7 @@ fn salary_net_factor(tax: &TaxSettings) -> f64 {
 pub fn derive_gross_for_hourly_target(
     md: &MonthData, month: Month, year: i32,
     schedule: &WorkSchedule, tax: &TaxSettings, average_month_hours: f64,
+    precision: Precision,
 ) -> Option<f64> {
     let target = md.net_hourly_target?;
     if !target.is_finite() || target <= 0.0 {
@@ -382,11 +406,12 @@ pub fn derive_gross_for_hourly_target(
     if !factor.is_finite() || factor <= 0.0 {
         return None;
     }
-    let payments = compute_payments(md, &days, month.days_in_month(year), tax);
-    let base_salary = parse_money(&md.base_salary);
+    let payments = compute_payments_with_precision(md, &days, month.days_in_month(year), tax, precision);
+    let base_salary = terminal(parse_money(&md.base_salary), precision);
     let gross = base_salary + (target * weighted_hours + payments.net) / factor;
     if gross.is_finite() && gross > 0.0 {
-        Some(gross)
+        let released = terminal(gross, precision);
+        (released > 0.0).then_some(released)
     } else {
         None
     }
@@ -412,28 +437,31 @@ fn accounted_working_hours(
 pub fn compute(state: &AppState) -> Stats {
     let empty = MonthData::new_month();
     let md = state.current_ref().unwrap_or(&empty);
-    let average = resolve_average_norm(
+    let average = resolve_average_norm_with_precision(
         state.current_year,
         &state.months,
         &state.schedule,
         &state.average_norms,
+        state.precision,
     );
-    compute_for(
+    compute_for_precision(
         md,
         state.current_month,
         state.current_year,
         &state.schedule,
         &state.tax,
         average.monthly_hours,
+        state.precision,
     )
 }
 
-pub fn compute_for(
+pub fn compute_for_precision(
     md: &MonthData, month: Month, year: i32,
     schedule: &WorkSchedule, tax: &TaxSettings, average_month_hours: f64,
+    precision: Precision,
 ) -> Stats {
-    let base_salary = parse_money(&md.base_salary);
-    let manual_gross = parse_money(&md.gross_salary);
+    let base_salary = terminal(parse_money(&md.base_salary), precision);
+    let manual_gross = terminal(parse_money(&md.gross_salary), precision);
     let derived_gross = derive_gross_for_hourly_target(
         md,
         month,
@@ -441,6 +469,7 @@ pub fn compute_for(
         schedule,
         tax,
         average_month_hours,
+        precision,
     );
     let gross_derived = derived_gross.is_some();
     let gross = match derived_gross {
@@ -451,12 +480,12 @@ pub fn compute_for(
     let days = month_days(md, month, year, schedule);
 
     let working_days = days.iter().filter(|d| d.work_hours > 0.0).count() as u32;
-    let actual_working_hours: f64 = days.iter().map(|d| d.work_hours).sum();
+    let actual_working_hours = terminal(days.iter().map(|d| d.work_hours).sum(), precision);
     let working_hours = accounted_working_hours(md, actual_working_hours, average_month_hours);
-    let overtime_hours: f64 = days.iter().map(|d| d.overtime_hours).sum();
+    let overtime_hours = terminal(days.iter().map(|d| d.overtime_hours).sum(), precision);
     let overtime_rate = md.overtime_preset.value(md.overtime_custom);
 
-    let total_hours = working_hours + overtime_hours;
+    let total_hours = terminal(working_hours + overtime_hours, precision);
     let weighted_hours = working_hours + overtime_hours * overtime_rate;
 
     // Gross is now the total source of the month's pay. Until a positive
@@ -464,7 +493,7 @@ pub fn compute_for(
     // NET from an empty Gross.
     let has_gross = gross > 0.0;
     let payments = if has_gross {
-        compute_payments(md, &days, month.days_in_month(year), tax)
+        compute_payments_with_precision(md, &days, month.days_in_month(year), tax, precision)
     } else {
         PaymentsBreakdown::default()
     };
@@ -483,33 +512,66 @@ pub fn compute_for(
     let gross_hours_pool = (gross - base_salary - payments.gross).max(0.0);
     let hours_net_pool = ((gross - base_salary) * salary_net_factor(tax) - payments.net).max(0.0);
 
-    let (net_hourly_rate, working_hours_pay, overtime_pay) =
+    let (net_hourly_rate_raw, gross_rate_raw, working_hours_pay_raw, overtime_pay_raw) =
         if weighted_hours > 0.0 && weighted_hours.is_finite() {
             let gross_rate = gross_hours_pool / weighted_hours;
+            let net_rate = hours_net_pool / weighted_hours;
             (
-                hours_net_pool / weighted_hours,
+                net_rate,
+                gross_rate,
                 gross_hours_pool * working_hours / weighted_hours,
                 gross_rate * overtime_hours * overtime_rate,
             )
         } else {
-            (0.0, 0.0, 0.0)
+            (0.0, 0.0, 0.0, 0.0)
         };
+
+    // Every displayed amount is a terminal result. Withholdings are rounded
+    // once, then NET balances the released GROSS so the ledger adds up at the
+    // selected precision. Hourly shares stay independent reference amounts.
+    let net_hourly_rate = terminal(net_hourly_rate_raw, precision);
+    let gross_hourly_rate = terminal(gross_rate_raw, precision);
+    let working_hours_pay = terminal(working_hours_pay_raw, precision);
+    let overtime_pay = terminal(overtime_pay_raw, precision);
+    let net_overtime_pay = terminal(
+        net_hourly_rate_raw * overtime_hours * overtime_rate,
+        precision,
+    );
+    let ndfl = terminal(tr.ndfl, precision);
+    let fszen = terminal(tr.fszen, precision);
+    let union = terminal(tr.union, precision);
+    let payments_tax = terminal(payments.tax, precision);
+    let deduction = terminal(tr.deduction, precision);
+    let net = if has_gross {
+        terminal(gross - ndfl - fszen - union - payments_tax, precision)
+    } else {
+        0.0
+    };
 
     Stats {
         gross, gross_derived, working_days, working_hours, actual_working_hours,
         overtime_hours, overtime_rate, overtime_pay, total_hours,
-        net: tr.net + payments.net, ndfl: tr.ndfl, fszen: tr.fszen,
-        union: tr.union, deduction: tr.deduction,
+        net, ndfl, fszen, union, deduction,
         working_hours_pay, gross_hours_pool, hours_net_pool,
-        net_hourly_rate,
+        net_hourly_rate, gross_hourly_rate, net_overtime_pay,
         payments_gross: payments.gross,
-        payments_tax: payments.tax,
+        payments_tax,
         payments_taxable_gross: payments.taxable_gross,
         payments_net: payments.net,
     }
 }
 
-struct TaxResult { net: f64, ndfl: f64, fszen: f64, union: f64, deduction: f64 }
+#[cfg(test)]
+pub fn compute_for(
+    md: &MonthData, month: Month, year: i32,
+    schedule: &WorkSchedule, tax: &TaxSettings, average_month_hours: f64,
+) -> Stats {
+    compute_for_precision(
+        md, month, year, schedule, tax, average_month_hours, Precision::TenThousandths,
+    )
+}
+
+struct TaxResult { #[allow(dead_code)] net: f64, ndfl: f64, fszen: f64, union: f64, deduction: f64 }
 
 fn apply_taxes(gross: f64, t: &TaxSettings) -> TaxResult {
     let mut net = gross;
@@ -588,12 +650,18 @@ pub fn set_manual_overtime(
 /// Migrate old saved months: the legacy manually entered OVERTIME HOURS text becomes a
 /// monthly timesheet distribution. Idempotent: the legacy string is cleared after migration.
 pub fn migrate_state(state: &mut AppState) {
-    state.average_norms.retain(|_, value| match normalize_monthly_norm(*value) {
-        Some(normalized) => {
+    let precision = state.precision;
+    state.average_norms.retain(|_, value| {
+        if !value.is_finite() {
+            return false;
+        }
+        let normalized = terminal(*value, precision);
+        if (0.01..=744.0).contains(&normalized) {
             *value = normalized;
             true
+        } else {
+            false
         }
-        None => false,
     });
     let schedule = state.schedule;
     let keys: Vec<String> = state.months.keys().cloned().collect();
@@ -702,7 +770,8 @@ mod tests {
     }
 
     fn approx(a: f64, b: f64) {
-        assert!((a - b).abs() < 1e-8, "expected {b}, got {a}");
+        // Terminal results are rounded once to the default four decimals.
+        assert!((a - b).abs() < 5e-4, "expected {b}, got {a}");
     }
 
     #[test]
@@ -1353,13 +1422,13 @@ mod tests {
 
         let y2026 = resolve_average_norm(2026, &months, &schedule, &none);
         assert_eq!(y2026.annual_hours, 2032.0);
-        assert_eq!(y2026.auto_monthly_hours, 169.33);
-        assert_eq!(y2026.monthly_hours, 169.33);
+        assert_eq!(y2026.auto_monthly_hours, 169.3333);
+        assert_eq!(y2026.monthly_hours, 169.3333);
         assert_eq!(y2026.source, AverageNormSource::Auto);
 
         let y2027 = resolve_average_norm(2027, &months, &schedule, &none);
         assert_eq!(y2027.annual_hours, 2056.0);
-        assert_eq!(y2027.monthly_hours, 171.33);
+        assert_eq!(y2027.monthly_hours, 171.3333);
 
         // A leap year can still land on a whole number of hours per month.
         let y2028 = resolve_average_norm(2028, &months, &schedule, &none);
@@ -1375,7 +1444,7 @@ mod tests {
         // 254 planned weekdays in 2026: 254 * 7.25 / 12 = 153.4583...
         let mixed_norm = resolve_average_norm(2026, &months, &mixed, &none);
         assert_eq!(mixed_norm.annual_hours, 1841.5);
-        assert_eq!(mixed_norm.monthly_hours, 153.46);
+        assert_eq!(mixed_norm.monthly_hours, 153.4583);
 
         let schedule = WorkSchedule::default();
         let mut january = MonthData::new_default();
@@ -1389,7 +1458,7 @@ mod tests {
         // timesheet edits, including work on that holiday, do not enter the norm.
         assert_eq!(adjusted.annual_hours, 2040.0);
         assert_eq!(adjusted.monthly_hours, 170.0);
-        assert_eq!(resolve_average_norm(2027, &months, &schedule, &none).monthly_hours, 171.33);
+        assert_eq!(resolve_average_norm(2027, &months, &schedule, &none).monthly_hours, 171.3333);
     }
 
     #[test]
@@ -1405,8 +1474,8 @@ mod tests {
 
         let fixed = resolve_average_norm(2026, &months, &schedule, &overrides);
         assert_eq!(fixed.annual_hours, 2032.0);
-        assert_eq!(fixed.auto_monthly_hours, 169.33);
-        assert_eq!(fixed.monthly_hours, 168.26);
+        assert_eq!(fixed.auto_monthly_hours, 169.3333);
+        assert_eq!(fixed.monthly_hours, 168.256);
         assert_eq!(fixed.source, AverageNormSource::Custom);
 
         for year in [2027, 2028, 2029, 2030] {
@@ -1418,7 +1487,7 @@ mod tests {
         overrides.remove(&2026);
         let reset = resolve_average_norm(2026, &months, &schedule, &overrides);
         assert_eq!(reset.source, AverageNormSource::Auto);
-        assert_eq!(reset.monthly_hours, 169.33);
+        assert_eq!(reset.monthly_hours, 169.3333);
     }
 
     #[test]
@@ -1596,7 +1665,7 @@ mod tests {
         md.gross_salary = "1600".into();
 
         let automatic = compute(&state);
-        assert_eq!(automatic.working_hours, 169.33);
+        assert_eq!(automatic.working_hours, 169.3333);
         assert_eq!(automatic.actual_working_hours, 176.0);
         assert!(automatic.net_hourly_rate > 0.0);
         let automatic_rate = automatic.net_hourly_rate;
@@ -1612,4 +1681,93 @@ mod tests {
         approx(actual.net_hourly_rate, actual.hours_net_pool / 176.0);
     }
 
+    #[test]
+    fn selected_precision_controls_auto_norm_and_recomputes_target_results() {
+        use crate::precision::fmt_money;
+
+        let schedule = WorkSchedule::default();
+        let months = BTreeMap::new();
+        let overrides = BTreeMap::new();
+        let expected = [
+            (Precision::Thousandths, 169.333),
+            (Precision::TenThousandths, 169.3333),
+            (Precision::HundredThousandths, 169.33333),
+        ];
+        let mut state = AppState::default();
+        state.current_year = 2026;
+        state.current_month = Month::December;
+        let md = state.current_mut();
+        md.base_salary = "1000".into();
+        md.net_hourly_target = Some(10.1234);
+        let mut gross_values = Vec::new();
+        let mut net_values = Vec::new();
+        for (precision, hours) in expected {
+            let norm = resolve_average_norm_with_precision(2026, &months, &schedule, &overrides, precision);
+            assert_eq!(norm.monthly_hours, hours);
+            state.precision = precision;
+            let stats = compute(&state);
+            assert_eq!(stats.working_hours, hours);
+            assert!(stats.gross_derived);
+            let gross = fmt_money(stats.gross, precision);
+            let net = fmt_money(stats.net, precision);
+            let places = precision.decimals() as usize;
+            assert_eq!(gross.split(',').nth(1).unwrap().len(), places, "{gross}");
+            assert_eq!(net.split(',').nth(1).unwrap().len(), places, "{net}");
+            gross_values.push(gross);
+            net_values.push(net);
+        }
+        assert_ne!(gross_values[0], gross_values[1]);
+        assert_ne!(gross_values[1], gross_values[2]);
+        assert_ne!(net_values[0], net_values[1]);
+        assert_ne!(net_values[1], net_values[2]);
+        assert_eq!(state.current_ref().unwrap().net_hourly_target, Some(10.1234));
+    }
+
+    #[test]
+    fn every_terminal_money_result_rounds_to_selected_digits_and_net_balances_gross() {
+        use crate::precision::fmt_money;
+
+        let schedule = WorkSchedule::default();
+        let tax = TaxSettings::default();
+        let md = sample_month_with_payments();
+        for precision in Precision::ALL {
+            let s = compute_for_precision(&md, Month::December, 2026, &schedule, &tax, 0.0, precision);
+            for (name, value) in [
+                ("gross", s.gross), ("net", s.net), ("ndfl", s.ndfl), ("fszen", s.fszen),
+                ("union", s.union), ("payments tax", s.payments_tax), ("deduction", s.deduction),
+                ("gross hourly", s.gross_hourly_rate), ("net hourly", s.net_hourly_rate),
+                ("gross overtime", s.overtime_pay), ("net overtime", s.net_overtime_pay),
+            ] {
+                let formatted = fmt_money(value, precision);
+                let digits = formatted.split(',').nth(1).unwrap_or_else(|| panic!("{name}: {formatted}"));
+                assert_eq!(digits.len(), precision.decimals() as usize, "{name}: {formatted}");
+            }
+            let balance = terminal(s.gross - s.ndfl - s.fszen - s.union - s.payments_tax, precision);
+            assert_eq!(balance, s.net, "{precision:?}");
+        }
+    }
+
+    #[test]
+    fn hourly_and_overtime_rows_expose_both_gross_and_net_reference_amounts() {
+        use crate::precision::{fmt_hours, fmt_money};
+
+        let schedule = WorkSchedule::default();
+        let mut md = MonthData::new_default();
+        md.base_salary = "1000".into();
+        md.gross_salary = "3000".into();
+        md.hours_basis = HoursBasis::Average;
+        md.overtime_preset = OvertimeRatePreset::X2;
+        md.days.insert(1, DayEntry { work_hours: Some(8.0), overtime_hours: 5.0 });
+        // N = 90, O = 5, k = 2 => W = 100 weighted hours.
+        for precision in Precision::ALL {
+            let s = compute_for_precision(&md, Month::December, 2026, &schedule, &TaxSettings::default(), 90.0, precision);
+            assert_eq!(s.total_hours, 95.0);
+            assert_eq!(fmt_money(s.gross_hourly_rate, precision), fmt_money(20.0, precision));
+            assert_eq!(fmt_money(s.net_hourly_rate, precision), fmt_money(17.2, precision));
+            assert_eq!(fmt_money(s.overtime_pay, precision), fmt_money(200.0, precision));
+            assert_eq!(fmt_money(s.net_overtime_pay, precision), fmt_money(172.0, precision));
+            assert_eq!(fmt_hours(s.working_hours, precision), "90");
+            assert_eq!(fmt_hours(s.overtime_hours, precision), "5");
+        }
+    }
 }

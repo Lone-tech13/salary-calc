@@ -135,6 +135,7 @@ mod tests {
         state.schedule.hours[0] = 7.5;
         state.current_year = 2031;
         state.average_norms.insert(2031, 168.25);
+        state.precision = crate::models::Precision::HundredThousandths;
         let mut md = crate::models::MonthData::new_default();
         md.base_salary = "1200".into();
         md.gross_salary = "1600".into();
@@ -182,6 +183,7 @@ mod tests {
         month.remove("net_hourly_target");
         month.remove("hours_basis");
         value.as_object_mut().unwrap().remove("average_norms");
+        value.as_object_mut().unwrap().remove("precision");
         let path = test_path("legacy");
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(&path, serde_json::to_string(&value).unwrap()).unwrap();
@@ -195,6 +197,7 @@ mod tests {
         assert_eq!(md.net_hourly_target, None);
         assert_eq!(md.hours_basis, crate::models::HoursBasis::Actual);
         assert!(loaded.average_norms.is_empty());
+        assert_eq!(loaded.precision, crate::models::Precision::TenThousandths);
         assert!(md.overtime_hours.is_empty());
         assert!(md.days.values().all(|d| d.work_hours.is_none()));
         let schedule = loaded.schedule;
@@ -221,7 +224,7 @@ mod tests {
 
         let loaded = load_from(&path);
         assert_eq!(loaded.average_norms.len(), 1);
-        assert_eq!(loaded.average_norms.get(&2031), Some(&168.26));
+        assert_eq!(loaded.average_norms.get(&2031), Some(&168.256));
         let _ = fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
     }
 
