@@ -81,7 +81,7 @@ pub fn tr(lang: Language, en: &'static str) -> &'static str {
         "Switch interface language between English and Russian" => "Переключить язык интерфейса между English и Русский",
         "Choose how many digits after the decimal comma are kept in final results." => "Выберите, сколько знаков после запятой сохраняется в итоговых результатах.",
         "Applies to every month, hourly rate, tax and norm. The selected precision is saved immediately." => "Действует для всех месяцев, часовых ставок, налогов и норм. Выбранная точность сохраняется сразу.",
-        "Show money to hundredths" => "Показывать деньги до сотых",
+        "Show rounding to hundredths" => "Показывать округление до сотых",
         "On · BYN amounts and money rates have 2 decimal places" => "Вкл. · суммы BYN и денежные ставки показываются с 2 знаками",
         "Off · BYN amounts follow the selected precision" => "Выкл. · суммы BYN показываются с выбранной точностью",
         "Display only. Calculations and saved norms and targets keep the selected rounding precision." => "Только отображение. Расчёты, сохранённые нормы и цели сохраняют выбранную точность округления.",
@@ -313,5 +313,21 @@ mod tests {
         assert_eq!(tr(Language::Russian, "GROSS"), "GROSS");
         assert_eq!(tr(Language::Russian, "BYN"), "BYN");
         assert_eq!(Language::default(), Language::English);
+    }
+
+    #[test]
+    fn rounding_label_describes_rounding_in_both_languages() {
+        assert_eq!(
+            tr(Language::English, "Show rounding to hundredths"),
+            "Show rounding to hundredths"
+        );
+        assert_eq!(
+            tr(Language::Russian, "Show rounding to hundredths"),
+            "Показывать округление до сотых"
+        );
+        assert_ne!(
+            tr(Language::Russian, "Show money to hundredths"),
+            "Показывать деньги до сотых"
+        );
     }
 }

@@ -256,6 +256,17 @@ fn toggle_precision(mut active: Signal<ActiveWindow>) {
     active.set(next_precision_window(active()));
 }
 
+/// Both opt-in switches in the precision window use the same track, thumb and
+/// active colours. The language switch additionally carries its own hook for
+/// keeping the language name in its normal mixed case.
+fn switch_row_class(active: bool) -> &'static str {
+    if active {
+        "preset-row precision-row money-display-toggle active"
+    } else {
+        "preset-row precision-row money-display-toggle"
+    }
+}
+
 fn reset_month_ui(
     mut overtime_draft: Signal<Option<String>>,
     mut overtime_baseline: Signal<Option<BTreeMap<u8, DayEntry>>>,
@@ -417,6 +428,15 @@ fn apply_precision(state: &mut AppState, next: Precision) {
 /// configured-precision view again.
 fn toggle_money_hundredths(state: &mut AppState) {
     state.show_money_in_hundredths = !state.show_money_in_hundredths;
+}
+
+/// Switch the interface language without touching any month, calculation or
+/// other display preference. The next save persists the new language globally.
+fn toggle_language(state: &mut AppState) {
+    state.language = match state.language {
+        Language::English => Language::Russian,
+        Language::Russian => Language::English,
+    };
 }
 
 fn clear_norm_editor(
@@ -1937,11 +1957,8 @@ fn App() -> Element {
                     aria_checked: if lang == models::Language::Russian { "true" } else { "false" },
                     aria_label: i18n::tr(lang, "Interface language"),
                     title: i18n::tr(lang, "Switch interface language between English and Russian"),
-                    class: if lang == models::Language::Russian { "preset-row precision-row language-toggle active" } else { "preset-row precision-row language-toggle" },
-                    onclick: move |_| {
-                        let mut st = state.write();
-                        st.language = match st.language { models::Language::English => models::Language::Russian, models::Language::Russian => models::Language::English };
-                    },
+                    class: "{switch_row_class(lang == models::Language::Russian)} language-toggle",
+                    onclick: move |_| toggle_language(&mut state.write()),
                     span { class: "precision-copy",
                         span { class: "preset-name", {i18n::tr(lang, "Language")} }
                         span { class: "precision-desc", {match lang { models::Language::English => "English", models::Language::Russian => "Русский" }} }
@@ -1978,15 +1995,11 @@ fn App() -> Element {
                     r#type: "button",
                     role: "switch",
                     aria_checked: if s.show_money_in_hundredths { "true" } else { "false" },
-                    aria_label: i18n::tr(lang, "Show money to hundredths"),
-                    class: if s.show_money_in_hundredths {
-                        "preset-row precision-row money-display-toggle active"
-                    } else {
-                        "preset-row precision-row money-display-toggle"
-                    },
+                    aria_label: i18n::tr(lang, "Show rounding to hundredths"),
+                    class: switch_row_class(s.show_money_in_hundredths),
                     onclick: move |_| toggle_money_hundredths(&mut state.write()),
                     span { class: "precision-copy",
-                        span { class: "preset-name", {i18n::tr(lang, "Show money to hundredths")} }
+                        span { class: "preset-name", {i18n::tr(lang, "Show rounding to hundredths")} }
                         span { class: "precision-desc",
                             if s.show_money_in_hundredths {
                                 {i18n::tr(lang, "On · BYN amounts and money rates have 2 decimal places")}
@@ -2837,5 +2850,63 @@ mod tests {
         state.current_mut().gross_salary = "1700".into();
         assert!(!commit_hourly_rate(&mut state, "20", None));
         assert_eq!(calc::compute(&state).gross, 1700.0);
+    }
+
+    #[test]
+    fn language_toggle_flips_only_language_and_is_reversible() {
+        let mut state = AppState::default();
+        state.current_mut().base_salary = "2350".into();
+        state.show_money_in_hundredths = true;
+        state.precision = Precision::TenThousandths;
+        let original = state.clone();
+
+        toggle_language(&mut state);
+        assert_eq!(state.language, Language::Russian);
+        let mut expected = original.clone();
+        expected.language = Language::Russian;
+        assert_eq!(state, expected, "only the language may change");
+
+        toggle_language(&mut state);
+        assert_eq!(state, original, "the second press must return to English");
+    }
+
+    #[test]
+    fn language_and_money_switches_share_the_same_visual_row_states() {
+        assert_eq!(
+            switch_row_class(false),
+            "preset-row precision-row money-display-toggle"
+        );
+        assert_eq!(
+            switch_row_class(true),
+            "preset-row precision-row money-display-toggle active"
+        );
+        let source = include_str!("main.rs");
+        assert!(source.contains("class: switch_row_class(s.show_money_in_hundredths),"));
+        assert!(source.contains("switch_row_class(lang == models::Language::Russian)"));
+    }
+
+    #[test]
+    fn own_overtime_rate_matches_base_salary_padding_and_value_typography() {
+        let css = include_str!("../assets/automata.css");
+        let rule = |marker: &str| {
+            let start = css.find(marker).unwrap_or_else(|| panic!("missing shared rule {marker}"));
+            let rest = &css[start..];
+            let end = rest.find('}').unwrap_or_else(|| panic!("unterminated rule {marker}"));
+            &rest[..end]
+        };
+
+        let inner = rule(".base .hud > .inner,\n.own-overtime-rate .hud > .inner {");
+        for declaration in ["gap: 8px;", "padding: 0 13px 0 14px;"] {
+            assert!(inner.contains(declaration), "own-rate inner is missing {declaration}");
+        }
+        let value = rule(".base .value,\n.own-overtime-rate .value {");
+        for declaration in [
+            "flex: 1 1 auto;",
+            "width: 100%;",
+            "font-size: 27px;",
+            "letter-spacing: 0.032em;",
+        ] {
+            assert!(value.contains(declaration), "own-rate value is missing {declaration}");
+        }
     }
 }

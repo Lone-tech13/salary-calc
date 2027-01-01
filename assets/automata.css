@@ -621,12 +621,14 @@ input:focus-visible {
     margin-top: 0;
 }
 
-.base .hud > .inner {
+.base .hud > .inner,
+.own-overtime-rate .hud > .inner {
     gap: 8px;
     padding: 0 13px 0 14px;
 }
 
-.base .value {
+.base .value,
+.own-overtime-rate .value {
     flex: 1 1 auto;
     width: 100%;
     font-size: 27px;
