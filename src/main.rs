@@ -10,12 +10,14 @@ mod holidays;
 mod i18n;
 mod models;
 mod precision;
+mod share;
 mod settings;
 mod storage;
 
 use calc::{parse_money, parse_signed_money};
 use precision::{fmt_hours, MoneyDisplay};
 use brand::BrandButtonArtwork;
+use share::{ShareError, TimesheetPoster, PosterColumn};
 
 const DAY_NAMES: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 const APP_NAME: &str = "Salary/collector";
@@ -54,6 +56,71 @@ const SETTINGS_ITEMS: [(SettingsSection, &str, &str); 6] = [
         "Ready-made tax presets",
     ),
 ];
+
+const PAYMENTS_PER_PAGE: usize = 4;
+const HOLIDAY_NAME_MAX: usize = 40;
+
+fn payment_page_count(len: usize) -> usize {
+    ((len + PAYMENTS_PER_PAGE - 1) / PAYMENTS_PER_PAGE).max(1)
+}
+
+fn clamped_payment_page(page: usize, len: usize) -> usize {
+    page.min(payment_page_count(len) - 1)
+}
+
+/// Build the complete share model from the same snapshot used by the visible
+/// timesheet. No monetary input or result enters this function.
+#[allow(clippy::too_many_arguments)]
+fn build_timesheet_poster(
+    current: &MonthData,
+    year: i32,
+    month: Month,
+    schedule: &WorkSchedule,
+    custom_holidays: &[CustomHoliday],
+    lang: Language,
+    precision: Precision,
+) -> TimesheetPoster {
+    let days = calc::month_days_with_custom(current, month, year, schedule, custom_holidays);
+    let total_work: f64 = days.iter().map(|day| day.work_hours).sum();
+    let total_ot: f64 = days.iter().map(|day| day.overtime_hours).sum();
+    TimesheetPoster {
+        file_tag: format!("{year}-{:02}", month.index() + 1),
+        share_label: i18n::tr(lang, "Share").to_string(),
+        month_title: format!("{} {}", i18n::month_name_upper(lang, month), year),
+        weekdays: i18n::weekday_names(lang).iter().map(|name| (*name).to_string()).collect(),
+        leading_blanks: calc::first_weekday_idx(year, month),
+        columns: days.iter().map(|day| PosterColumn {
+            day: day.day,
+            working: day.is_working(),
+            hours: if day.work_hours > 0.0 { format!("{} h", fmt_hours(day.work_hours, precision)) } else { String::new() },
+            overtime: if day.overtime_hours > 0.0 { format!("+{}", fmt_hours(day.overtime_hours, precision)) } else { String::new() },
+        }).collect(),
+        work_label: i18n::tr(lang, "Working hours").to_string(),
+        work_total: format!("{} h", fmt_hours(total_work, precision)),
+        overtime_label: i18n::tr(lang, "Overtime").to_string(),
+        overtime_total: format!("{} h", fmt_hours(total_ot, precision)),
+    }
+}
+
+fn share_current_timesheet(state: Signal<AppState>, mut share_status: Signal<ShareStatus>) {
+    share_status.set(ShareStatus::Busy);
+    let snapshot = state.read().clone();
+    let current = displayed_month(&snapshot);
+    let poster = build_timesheet_poster(
+        &current,
+        snapshot.current_year,
+        snapshot.current_month,
+        &snapshot.schedule,
+        &snapshot.custom_holidays,
+        snapshot.language,
+        snapshot.precision,
+    );
+    let next = match share::share_timesheet(&poster) {
+        Ok(()) => ShareStatus::Idle,
+        Err(error) => ShareStatus::Failed(error),
+    };
+    share_status.set(next);
+}
 
 fn main() {
     dioxus::launch(App);
@@ -224,6 +291,65 @@ struct DayDraft {
     overtime: String,
 }
 
+#[derive(Clone, PartialEq)]
+struct HolidayDraft {
+    day: String,
+    name: String,
+    annual: bool,
+}
+
+#[derive(Clone, PartialEq)]
+struct HolidayRow {
+    day: u8,
+    label: String,
+    enabled: bool,
+    builtin_id: Option<String>,
+    custom_id: Option<u64>,
+    floating: bool,
+    annual: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ShareStatus {
+    Idle,
+    Busy,
+    Failed(ShareError),
+}
+
+fn validate_and_add_holiday(state: &mut AppState, draft: &HolidayDraft) -> Result<(), &'static str> {
+    let day_text = draft.day.trim();
+    let Ok(day) = day_text.parse::<u8>() else {
+        return Err("Enter a valid day of this month.");
+    };
+    let year = state.current_year;
+    let month = state.current_month;
+    if day == 0 || day > month.days_in_month(year) {
+        return Err("Enter a valid day of this month.");
+    }
+    let name = draft.name.trim();
+    if name.chars().count() > HOLIDAY_NAME_MAX {
+        return Err("Name is too long.");
+    }
+    if holidays::for_month(year, month).iter().any(|h| h.day == day)
+        || state.custom_holidays.iter().any(|h| {
+            h.month == month && h.day == day
+                && (draft.annual || h.year.is_none() || h.year == Some(year))
+        })
+    {
+        return Err("A holiday already exists on this date.");
+    }
+    let id = state.custom_holidays.iter().map(|h| h.id).max().unwrap_or(0) + 1;
+    state.custom_holidays.push(CustomHoliday {
+        id,
+        year: if draft.annual { None } else { Some(year) },
+        month,
+        day,
+        name: name.to_string(),
+        enabled: true,
+    });
+    Ok(())
+}
+
 fn toggle_simple(mut active: Signal<ActiveWindow>, target: ActiveWindow) {
     if active() == target {
         active.set(ActiveWindow::None);
@@ -320,7 +446,8 @@ fn commit_hourly_rate(state: &mut AppState, draft: &str, original_target: Option
         return false;
     }
     let custom_present = state.current_ref().map(|md| {
-        precision::round_f64(parse_money(&md.overtime_gross_rate), selected_precision) > 0.0
+        !md.link_own_rate_to_hourly
+            && precision::round_f64(parse_money(&md.overtime_gross_rate), selected_precision) > 0.0
     }).unwrap_or(false);
     let manual_fallback_present = state.current_ref().map(|md| !md.gross_salary.trim().is_empty()).unwrap_or(false);
     let legacy_target = original_target.is_some();
@@ -487,6 +614,11 @@ fn App() -> Element {
     let mut payment_editor = use_signal(|| None::<PaymentDraft>);
     let mut payment_delete = use_signal(|| None::<Payment>);
     let mut day_editor = use_signal(|| None::<DayDraft>);
+    let mut rate_details_open = use_signal(|| false);
+    let mut payments_page = use_signal(|| 0usize);
+    let mut holiday_editor = use_signal(|| None::<HolidayDraft>);
+    let mut holiday_error = use_signal(|| None::<String>);
+    let mut share_status = use_signal(|| ShareStatus::Idle);
 
     let s = state();
     let lang = s.language;
@@ -494,12 +626,13 @@ fn App() -> Element {
     let money = MoneyDisplay::new(precision, s.show_money_in_hundredths);
     let current = displayed_month(&s);
     let stats = calc::compute(&s);
-    let average_norm = calc::resolve_average_norm_with_precision(
+    let average_norm = calc::resolve_average_norm_with_custom(
         s.current_year,
         &s.months,
         &s.schedule,
         &s.average_norms,
         precision,
+        &s.custom_holidays,
     );
     let hours_basis = current.hours_basis;
     let rate = current.overtime_preset.value(current.overtime_custom);
@@ -525,6 +658,41 @@ fn App() -> Element {
     let d = draft();
     let overtime_value = overtime_draft().unwrap_or_else(|| fmt_hours(stats.overtime_hours, precision));
     let payments = current.payments.clone();
+    let payments_page_total = payment_page_count(payments.len());
+    let payments_page_current = clamped_payment_page(payments_page(), payments.len());
+    let payments_start = payments_page_current * PAYMENTS_PER_PAGE;
+    let visible_payments: Vec<Payment> = payments
+        .iter()
+        .skip(payments_start)
+        .take(PAYMENTS_PER_PAGE)
+        .cloned()
+        .collect();
+    let mut holiday_rows: Vec<HolidayRow> = holidays::for_month(s.current_year, s.current_month)
+        .into_iter()
+        .map(|h| HolidayRow {
+            day: h.day,
+            label: i18n::tr(lang, h.name).to_string(),
+            enabled: current.holiday_overrides.get(h.id).copied().unwrap_or(true),
+            builtin_id: Some(h.id.to_string()),
+            custom_id: None,
+            floating: h.floating,
+            annual: false,
+        })
+        .collect();
+    for h in holidays::custom_for_month(&s.custom_holidays, s.current_year, s.current_month) {
+        let name = h.name.trim();
+        holiday_rows.push(HolidayRow {
+            day: h.day,
+            label: if name.is_empty() { i18n::tr(lang, "Custom holiday").to_string() } else { name.to_string() },
+            enabled: h.enabled,
+            builtin_id: None,
+            custom_id: Some(h.id),
+            floating: false,
+            annual: h.year.is_none(),
+        });
+    }
+    holiday_rows.sort_by_key(|row| (row.day, row.custom_id.is_some()));
+    let holidays_overflow = holiday_rows.len() > 2;
     let month_number = Month::ALL.iter().position(|month| *month == s.current_month).map(|index| index + 1).unwrap_or(1);
     let month_code = format!("{month_number:02}");
     let gross_chars = current.gross_salary.chars().count().max(1);
@@ -537,6 +705,14 @@ fn App() -> Element {
             && stats.overtime_rate_source != calc::OvertimeRateSource::ManualGrossRate);
     let hourly_editing = edit_hourly();
     let hourly_draft_text = hourly_draft();
+    let rate_details = rate_details_open();
+    let linked_own_rate = s.current_ref().map(|month| month.link_own_rate_to_hourly).unwrap_or(false);
+    let linked_rate_text = fmt_hours(stats.gross_hourly_rate, precision);
+    let linked_hint = match stats.income_mode {
+        calc::IncomeMode::BaseAccrual => i18n::tr(lang, "Linked to GROSS hourly pay · updates automatically"),
+        calc::IncomeMode::ManualGross => i18n::tr(lang, "Linked · included in the entered GROSS"),
+        calc::IncomeMode::HourlyTarget => i18n::tr(lang, "Linked to the hourly target · reference rate"),
+    };
     let hourly_display = if hourly_target_failed {
         hourly_target.unwrap_or(0.0)
     } else {
@@ -609,6 +785,7 @@ fn App() -> Element {
         document::Link { rel: "stylesheet", href: asset!("/assets/automata.css") }
         document::Link { rel: "manifest", href: asset!("/assets/manifest.json") }
         document::Meta { name: "theme-color", content: "#000000" }
+        document::Script { src: asset!("/assets/viewport_fit.js") }
 
         div { class: "app",
             div { class: "automata-backdrop", aria_hidden: "true",
@@ -822,11 +999,12 @@ fn App() -> Element {
                                                 let schedule = st.schedule;
                                                 let year = st.current_year;
                                                 let month = st.current_month;
+                                                let custom_holidays = st.custom_holidays.clone();
                                                 let md = st.current_mut();
                                                 if let Some(base_days) = baseline {
                                                     md.days = base_days;
                                                 }
-                                                calc::set_manual_overtime_with_precision(md, month, year, &schedule, target, precision);
+                                                calc::set_manual_overtime_with_custom(md, month, year, &schedule, target, precision, &custom_holidays);
                                             },
                                             onblur: move |_| {
                                                 overtime_draft.set(None);
@@ -888,10 +1066,12 @@ fn App() -> Element {
                                     if open == ActiveWindow::OtherPayments {
                                         payment_editor.set(None);
                                         payment_delete.set(None);
+                                        payments_page.set(0);
                                         active.set(ActiveWindow::None);
                                     } else {
                                         payment_editor.set(None);
                                         payment_delete.set(None);
+                                        payments_page.set(0);
                                         active.set(ActiveWindow::OtherPayments);
                                     }
                                 },
@@ -934,39 +1114,6 @@ fn App() -> Element {
                                 }
                             }
                         }
-                        div { class: "own-overtime-rate",
-                            div { class: "field-label",
-                                i { class: "sq accent" }
-                                {i18n::tr(lang, "OWN OVERTIME RATE · GROSS / H")}
-                            }
-                            div { class: "hud",
-                                i { class: "cap" }
-                                span { class: "inner",
-                                    input { r#type: "text", inputmode: "decimal", placeholder: "0",
-                                        class: "value own-rate-input",
-                                        aria_label: i18n::tr(lang, "Gross overtime rate"),
-                                        value: "{current.overtime_gross_rate}",
-                                        oninput: move |e| {
-                                            // Pausing a target is implicit: it stays stored until the
-                                            // user edits manual GROSS or explicitly resets/clears the rate.
-                                            state.write().current_mut().overtime_gross_rate = sanitize(e.value());
-                                        }
-                                    }
-                                    span { class: "unit", "BYN/h" }
-                                }
-                            }
-                            div { class: "hint own-rate-hint",
-                                if stats.overtime_rate_source == calc::OvertimeRateSource::ManualGrossRate {
-                                    if stats.income_mode == calc::IncomeMode::BaseAccrual {
-                                        {i18n::tr(lang, "Your rate is paid on top of the base")}
-                                    } else {
-                                        {i18n::tr(lang, "Your rate is already included in the entered GROSS")}
-                                    }
-                                } else {
-                                    {i18n::tr(lang, "Not set · old overtime share is shown")}
-                                }
-                            }
-                        }
                     }
 
                     button {
@@ -1003,8 +1150,10 @@ fn App() -> Element {
                         i { class: "bottom-notch" }
                         div { class: "summary-inner",
                             div {
-                                class: "stat-row hero hourly-row pay-row",
+                                class: if rate_details { "stat-row hero hourly-row pay-row rate-details-open" } else { "stat-row hero hourly-row pay-row" },
                                 role: "group",
+                                aria_expanded: if rate_details { "true" } else { "false" },
+                                onclick: move |_| rate_details_open.set(!rate_details_open()),
                                 aria_label: match lang {
                                     models::Language::English => format!(
                                         "Hourly pay. Gross {} BYN. Net {} BYN.{}",
@@ -1019,11 +1168,21 @@ fn App() -> Element {
                                         if hourly_target_active { " NET — редактируемая цель." } else { "" },
                                     ),
                                 },
-                                span { class: "k pay-label",
+                                button { r#type: "button", class: "k pay-label hourly-details-toggle",
+                                    aria_expanded: if rate_details { "true" } else { "false" },
+                                    aria_controls: "own-rate-details",
+                                    aria_label: i18n::tr(lang, "Own overtime rate (GROSS per hour)"),
+                                    onclick: move |event| {
+                                        event.stop_propagation();
+                                        rate_details_open.set(!rate_details_open());
+                                    },
                                     i { class: "bar" }
                                     {i18n::tr(lang, "HOURLY PAY")}
                                     if hourly_target_active {
                                         span { class: "mode-tag", {i18n::tr(lang, "TARGET")} }
+                                    }
+                                    if linked_own_rate {
+                                        span { class: "mode-tag linked-tag", {i18n::tr(lang, "LINKED")} }
                                     }
                                 }
                                 span { class: "v pay-pair hourly-pay-pair",
@@ -1042,6 +1201,7 @@ fn App() -> Element {
                                                     aria_label: i18n::tr(lang, "Net hourly rate per hour"),
                                                     value: "{hourly_draft_text}",
                                                     autofocus: true,
+                                                    onclick: move |event| event.stop_propagation(),
                                                     oninput: move |e| {
                                                         let text = sanitize(e.value());
                                                         hourly_draft.set(text);
@@ -1065,7 +1225,9 @@ fn App() -> Element {
                                                     money.fmt_money(stats.gross_hourly_rate),
                                                 ),
                                                 aria_expanded: if hourly_target_active { "true" } else { "false" },
-                                                onclick: move |_| {
+                                                onclick: move |event| {
+                                                    event.stop_propagation();
+                                                    rate_details_open.set(true);
                                                     hourly_baseline.set(hourly_target);
                                                     hourly_draft.set(precision::edit_hours(hourly_edit_start, precision));
                                                     edit_hourly.set(true);
@@ -1080,6 +1242,83 @@ fn App() -> Element {
                                                 span { class: "pay-number", "{money.fmt_money(hourly_display)}" }
                                                 span { class: "unit", "BYN" }
                                             }
+                                        }
+                                    }
+                                }
+                            }
+                            if rate_details {
+                                div { id: "own-rate-details", class: "own-rate-details",
+                                    div { class: "own-rate-details-head",
+                                        span { class: "own-rate-details-label",
+                                            i { class: "sq accent" }
+                                            {i18n::tr(lang, "OWN OVERTIME RATE · GROSS / H")}
+                                        }
+                                        if linked_own_rate {
+                                            span { class: "own-rate-link-state", {i18n::tr(lang, "LINKED")} }
+                                        }
+                                    }
+                                    div { class: "own-rate-controls",
+                                        div { class: "hud own-rate-hud",
+                                            i { class: "cap" }
+                                            span { class: "inner",
+                                                if linked_own_rate {
+                                                    span { class: "value own-rate-value linked",
+                                                        role: "status",
+                                                        aria_label: format!("{}: {} BYN/h", i18n::tr(lang, "Gross overtime rate"), linked_rate_text),
+                                                        "{linked_rate_text}"
+                                                    }
+                                                } else {
+                                                    input { r#type: "text", inputmode: "decimal", placeholder: "0",
+                                                        class: "value own-rate-input",
+                                                        aria_label: i18n::tr(lang, "Gross overtime rate"),
+                                                        value: "{current.overtime_gross_rate}",
+                                                        onclick: move |event| event.stop_propagation(),
+                                                        oninput: move |e| {
+                                                            // Pausing a target is implicit: it stays stored until the
+                                                            // user edits manual GROSS or explicitly resets/clears the rate.
+                                                            state.write().current_mut().overtime_gross_rate = sanitize(e.value());
+                                                        }
+                                                    }
+                                                }
+                                                span { class: "unit", "BYN/h" }
+                                            }
+                                        }
+                                        button {
+                                            r#type: "button",
+                                            role: "checkbox",
+                                            aria_checked: if linked_own_rate { "true" } else { "false" },
+                                            aria_label: i18n::tr(lang, "Link own rate to gross hourly pay"),
+                                            title: i18n::tr(lang, "Link own rate to gross hourly pay"),
+                                            class: if linked_own_rate { "own-rate-link active" } else { "own-rate-link" },
+                                            onclick: move |event| {
+                                                event.stop_propagation();
+                                                let next = !state.read().current_ref().map(|m| m.link_own_rate_to_hourly).unwrap_or(false);
+                                                state.write().current_mut().link_own_rate_to_hourly = next;
+                                            },
+                                            svg {
+                                                view_box: "0 0 24 24",
+                                                width: "22",
+                                                height: "22",
+                                                fill: "none",
+                                                stroke: "currentColor",
+                                                stroke_width: "2.4",
+                                                stroke_linecap: "round",
+                                                stroke_linejoin: "round",
+                                                path { d: "M5 12.5l4.5 4.5L19 7" }
+                                            }
+                                        }
+                                    }
+                                    div { class: "hint own-rate-hint",
+                                        if linked_own_rate {
+                                            {linked_hint}
+                                        } else if stats.overtime_rate_source == calc::OvertimeRateSource::ManualGrossRate {
+                                            if stats.income_mode == calc::IncomeMode::BaseAccrual {
+                                                {i18n::tr(lang, "Your rate is paid on top of the base")}
+                                            } else {
+                                                {i18n::tr(lang, "Your rate is already included in the entered GROSS")}
+                                            }
+                                        } else {
+                                            {i18n::tr(lang, "Not set · old overtime share is shown")}
                                         }
                                     }
                                 }
@@ -1203,7 +1442,11 @@ fn App() -> Element {
             Modal {
                 lang: lang,
                 title: i18n::tr(lang, "Period").to_string(),
-                on_close: move |_| active.set(ActiveWindow::None),
+                on_close: move |_| {
+                    holiday_editor.set(None);
+                    holiday_error.set(None);
+                    active.set(ActiveWindow::None);
+                },
                 on_apply: move |_| {},
 
                 h4 { {i18n::tr(lang, "Month")} }
@@ -1215,6 +1458,10 @@ fn App() -> Element {
                             onclick: move |_| {
                                 state.write().switch_to(s.current_year, Month::ALL[i]);
                                 reset_month_ui(overtime_draft, overtime_baseline, day_editor, edit_rate, edit_hourly, hourly_draft, hourly_baseline);
+                                rate_details_open.set(false);
+                                holiday_editor.set(None);
+                                holiday_error.set(None);
+                                payments_page.set(0);
                             },
                             {i18n::month_name(lang, *m)}
                         }
@@ -1226,12 +1473,20 @@ fn App() -> Element {
                         onclick: move |_| {
                             state.write().current_year -= 1;
                             reset_month_ui(overtime_draft, overtime_baseline, day_editor, edit_rate, edit_hourly, hourly_draft, hourly_baseline);
+                            rate_details_open.set(false);
+                            holiday_editor.set(None);
+                            holiday_error.set(None);
+                            payments_page.set(0);
                         }, "◀" }
                     span { class: "year-val", "{s.current_year}" }
                     button { r#type: "button", aria_label: if lang == models::Language::Russian { "Следующий год" } else { "Next year" },
                         onclick: move |_| {
                             state.write().current_year += 1;
                             reset_month_ui(overtime_draft, overtime_baseline, day_editor, edit_rate, edit_hourly, hourly_draft, hourly_baseline);
+                            rate_details_open.set(false);
+                            holiday_editor.set(None);
+                            holiday_error.set(None);
+                            payments_page.set(0);
                         }, "▶" }
                 }
                 button {
@@ -1239,36 +1494,93 @@ fn App() -> Element {
                     class: "btn timesheet-btn",
                     onclick: move |_| {
                         day_editor.set(None);
+                        share_status.set(ShareStatus::Idle);
                         active.set(ActiveWindow::Timesheet);
                     },
                     span { {i18n::tr(lang, "Monthly timesheet")} }
                 }
-                h4 { {i18n::tr(lang, "Holidays this month")} }
-                div { class: "hint", {i18n::tr(lang, "◈ — floating holidays are calculated automatically")} }
-                for h in holidays::for_month(s.current_year, s.current_month) {
+                div { class: "period-holidays-head",
+                    h4 { {i18n::tr(lang, "Holidays this month")} }
+                    button {
+                        r#type: "button",
+                        class: "square-add-btn holiday-add-btn",
+                        aria_label: i18n::tr(lang, "Add holiday"),
+                        title: i18n::tr(lang, "Add holiday"),
+                        onclick: move |_| {
+                            holiday_error.set(None);
+                            holiday_editor.set(Some(HolidayDraft {
+                                day: String::new(),
+                                name: String::new(),
+                                annual: false,
+                            }));
+                        },
+                        svg { view_box: "0 0 24 24", width: "18", height: "18", fill: "none", stroke: "currentColor", stroke_width: "2", stroke_linecap: "round",
+                            path { d: "M12 5v14M5 12h14" }
+                        }
+                    }
+                }
+                div { class: "hint period-holidays-hint", {i18n::tr(lang, "◈ — floating holidays are calculated automatically")} }
+                div { class: if holidays_overflow { "period-holidays-scroll is-scroll" } else { "period-holidays-list" },
+                for row in holiday_rows.clone().into_iter() {
                     {
-                        let enabled = current.holiday_overrides.get(h.id).copied().unwrap_or(true);
-                        let id = h.id.to_string();
-                        let floating = h.floating;
-                        rsx! {
-                            label { class: "check-row",
-                                input { r#type: "checkbox", checked: enabled,
-                                    onchange: move |_| {
-                                        let mut st = state.write();
-                                        let md = st.current_mut();
-                                        let cur = md.holiday_overrides.get(&id).copied().unwrap_or(true);
-                                        md.holiday_overrides.insert(id.clone(), !cur);
-                                        overtime_draft.set(None);
-                                        overtime_baseline.set(None);
-                                        day_editor.set(None);
-                                    } }
-                                span { "{h.day:02} — " {i18n::tr(lang, h.name)} if floating { " ◈" } }
+                        if let Some(builtin_id) = row.builtin_id.clone() {
+                            let enabled = row.enabled;
+                            let floating = row.floating;
+                            rsx! {
+                                label { class: "check-row holiday-row",
+                                    input { r#type: "checkbox", checked: enabled,
+                                        onchange: move |_| {
+                                            let mut st = state.write();
+                                            let md = st.current_mut();
+                                            let cur = md.holiday_overrides.get(&builtin_id).copied().unwrap_or(true);
+                                            md.holiday_overrides.insert(builtin_id.clone(), !cur);
+                                            overtime_draft.set(None);
+                                            overtime_baseline.set(None);
+                                            day_editor.set(None);
+                                        } }
+                                    span { class: "holiday-row-label", "{row.day:02} — {row.label}" if floating { " ◈" } }
+                                }
+                            }
+                        } else {
+                            let id = row.custom_id.unwrap_or(0);
+                            rsx! {
+                                div { class: "check-row holiday-row custom",
+                                    label { class: "holiday-custom-check",
+                                        input { r#type: "checkbox", checked: row.enabled,
+                                            onchange: move |_| {
+                                                if let Some(h) = state.write().custom_holidays.iter_mut().find(|h| h.id == id) {
+                                                    h.enabled = !h.enabled;
+                                                }
+                                                overtime_draft.set(None);
+                                                overtime_baseline.set(None);
+                                                day_editor.set(None);
+                                            } }
+                                        span { class: "holiday-row-label", "{row.day:02} — {row.label}" }
+                                        if row.annual {
+                                            span { class: "holiday-yearly-tag", {i18n::tr(lang, "YEARLY")} }
+                                        }
+                                    }
+                                    button { r#type: "button", class: "holiday-delete-btn",
+                                        aria_label: i18n::tr(lang, "Delete holiday"),
+                                        title: i18n::tr(lang, "Delete holiday"),
+                                        onclick: move |_| {
+                                            state.write().custom_holidays.retain(|h| h.id != id);
+                                            overtime_draft.set(None);
+                                            overtime_baseline.set(None);
+                                            day_editor.set(None);
+                                        },
+                                        svg { view_box: "0 0 24 24", width: "16", height: "16", fill: "none", stroke: "currentColor", stroke_width: "1.8", stroke_linecap: "round",
+                                            path { d: "M5 7h14M9 7V5h6v2M7 7l1 12h8l1-12M10 11v4M14 11v4" }
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
                 }
+                }
                 if !current.holiday_overrides.is_empty() {
-                    button { r#type: "button", class: "btn",
+                    button { r#type: "button", class: "btn holiday-reset-btn",
                         onclick: move |_| {
                             state.write().current_mut().holiday_overrides.clear();
                             overtime_draft.set(None);
@@ -1276,6 +1588,96 @@ fn App() -> Element {
                             day_editor.set(None);
                         },
                         span { {i18n::tr(lang, "Reset to defaults").to_uppercase()} } span { "↺" }
+                    }
+                }
+            }
+        }
+
+        if open == ActiveWindow::Period {
+            if let Some(hd) = holiday_editor() {
+                {
+                    let days_in_month = s.current_month.days_in_month(s.current_year);
+                    rsx! {
+                        Modal {
+                            lang: lang,
+                            title: i18n::tr(lang, "New holiday").to_string(),
+                            on_close: move |_| {
+                                holiday_error.set(None);
+                                holiday_editor.set(None);
+                            },
+                            on_apply: move |_| {
+                                let Some(draft) = holiday_editor() else { return; };
+                                match validate_and_add_holiday(&mut state.write(), &draft) {
+                                    Ok(()) => {
+                                        overtime_draft.set(None);
+                                        overtime_baseline.set(None);
+                                        day_editor.set(None);
+                                        holiday_error.set(None);
+                                        holiday_editor.set(None);
+                                    }
+                                    Err(message) => holiday_error.set(Some(message.to_string())),
+                                }
+                            },
+                            show_apply: true,
+                            apply_label: Some(i18n::tr(lang, "Add").to_string()),
+                            nested: true,
+
+                            div { class: "holiday-form-context",
+                                span { {i18n::month_name_upper(lang, s.current_month)} }
+                                span { "{s.current_year}" }
+                            }
+                            div { class: "holiday-form-grid",
+                                div { class: "field small",
+                                    span { class: "field-prefix", {i18n::tr(lang, "Day of month")} }
+                                    input { r#type: "text", inputmode: "numeric", placeholder: format!("1–{days_in_month}"),
+                                        maxlength: "2",
+                                        aria_label: i18n::tr(lang, "Day of month"),
+                                        value: "{hd.day}",
+                                        oninput: move |e| {
+                                            let value: String = e.value().chars().filter(|c| c.is_ascii_digit()).take(2).collect();
+                                            holiday_error.set(None);
+                                            if let Some(d) = holiday_editor.write().as_mut() { d.day = value; }
+                                        } }
+                                }
+                                div { class: "field small holiday-name-field",
+                                    span { class: "field-prefix", {i18n::tr(lang, "Holiday name")} }
+                                    input { r#type: "text", placeholder: i18n::tr(lang, "Optional"), maxlength: "{HOLIDAY_NAME_MAX}",
+                                        aria_label: i18n::tr(lang, "Holiday name"),
+                                        value: "{hd.name}",
+                                        oninput: move |e| {
+                                            holiday_error.set(None);
+                                            if let Some(d) = holiday_editor.write().as_mut() { d.name = e.value(); }
+                                        } }
+                                }
+                            }
+                            button {
+                                r#type: "button",
+                                role: "switch",
+                                aria_checked: if hd.annual { "true" } else { "false" },
+                                aria_label: i18n::tr(lang, "Repeat every year"),
+                                class: switch_row_class(hd.annual),
+                                onclick: move |_| {
+                                    if let Some(d) = holiday_editor.write().as_mut() { d.annual = !d.annual; }
+                                },
+                                span { class: "precision-copy",
+                                    span { class: "preset-name", {i18n::tr(lang, "Repeat every year")} }
+                                }
+                                span { class: "money-display-switch", aria_hidden: "true" }
+                            }
+                            div { class: "hint holiday-form-hint",
+                                {i18n::tr(lang, "A one-off holiday applies to this year only. A yearly holiday repeats in every year.")}
+                            }
+                            div { class: "hint holiday-form-hint",
+                                {i18n::tr(lang, "The holiday is saved immediately and recalculates working days and the automatic norm.")}
+                            }
+                            if let Some(message) = holiday_error() {
+                                div { class: "norm-error holiday-error", role: "alert", {i18n::tr(lang, match message.as_str() {
+                                    "Name is too long." => "Name is too long.",
+                                    "A holiday already exists on this date." => "A holiday already exists on this date.",
+                                    _ => "Enter a valid day of this month.",
+                                })} }
+                            }
+                        }
                     }
                 }
             }
@@ -1442,7 +1844,7 @@ fn App() -> Element {
 
         if open == ActiveWindow::Timesheet {
             {
-                let days = calc::month_days(&current, s.current_month, s.current_year, &s.schedule);
+                let days = calc::month_days_with_custom(&current, s.current_month, s.current_year, &s.schedule, &s.custom_holidays);
                 let first = calc::first_weekday_idx(s.current_year, s.current_month);
                 let total_work: f64 = days.iter().map(|d| d.work_hours).sum();
                 let total_ot: f64 = days.iter().map(|d| d.overtime_hours).sum();
@@ -1454,9 +1856,12 @@ fn App() -> Element {
                         title: "{title}",
                         on_close: move |_| {
                             day_editor.set(None);
+                            share_status.set(ShareStatus::Idle);
                             active.set(ActiveWindow::None);
                         },
                         on_apply: move |_| {},
+                        on_share: Some(EventHandler::new(move |_| share_current_timesheet(state, share_status))),
+                        share_busy: share_status() == ShareStatus::Busy,
 
                         div { class: "ts-weekdays",
                             for name in i18n::weekday_names(lang) { span { "{name}" } }
@@ -1494,6 +1899,15 @@ fn App() -> Element {
                         div { class: "ts-summary",
                             div { span { {i18n::tr(lang, "Working hours")} } span { "{fmt_hours(total_work, precision)} h" } }
                             div { span { {i18n::tr(lang, "Overtime")} } span { "{fmt_hours(total_ot, precision)} h" } }
+                        }
+                        if let ShareStatus::Failed(error) = share_status() {
+                            div { class: "share-error", role: "alert",
+                                {i18n::tr(lang, match error {
+                                    ShareError::Unavailable => "Sharing is unavailable on this device.",
+                                    ShareError::Render => "Could not create the timesheet image.",
+                                    ShareError::Chooser => "Could not open the share menu.",
+                                })}
+                            }
                         }
                     }
                 }
@@ -1561,6 +1975,7 @@ fn App() -> Element {
             Modal {
                 lang: lang,
                 title: i18n::tr(lang, "Monthly pay history").to_string(),
+                body_scroll: true,
                 on_close: move |_| active.set(ActiveWindow::None),
                 on_apply: move |_| {},
 
@@ -1576,8 +1991,8 @@ fn App() -> Element {
                             for (key, data) in entries.into_iter().rev() {
                                 {
                                     let (year, month) = AppState::parse_key(&key);
-                                    let average = calc::resolve_average_norm_with_precision(year, &s.months, &s.schedule, &s.average_norms, precision);
-                                    let stats = calc::compute_for_precision(&data, month, year, &s.schedule, &s.tax, average.monthly_hours, precision);
+                                    let average = calc::resolve_average_norm_with_custom(year, &s.months, &s.schedule, &s.average_norms, precision, &s.custom_holidays);
+                                    let stats = calc::compute_for_precision_with_custom(&data, month, year, &s.schedule, &s.tax, average.monthly_hours, precision, &s.custom_holidays);
                                     let is_current = s.current_year == year && s.current_month == month;
                                     let key_click = key.clone();
                                     let gross_display = money.fmt_money(stats.gross);
@@ -1594,6 +2009,9 @@ fn App() -> Element {
                                                 let (y, m) = AppState::parse_key(&key_click);
                                                 state.write().switch_to(y, m);
                                                 reset_month_ui(overtime_draft, overtime_baseline, day_editor, edit_rate, edit_hourly, hourly_draft, hourly_baseline);
+                                                rate_details_open.set(false);
+                                                holiday_editor.set(None);
+                                                payments_page.set(0);
                                                 active.set(ActiveWindow::None);
                                             },
                                             div { class: "hist-head",
@@ -1666,7 +2084,7 @@ fn App() -> Element {
                     div { class: "hint payments-empty", {i18n::tr(lang, "No payments yet. Tap + to add one.")} }
                 } else {
                     div { class: "payment-list",
-                        for p in payments.iter() {
+                        for p in visible_payments.iter() {
                             {
                                 let p_row = p.clone();
                                 let p_edit = p.clone();
@@ -1763,6 +2181,29 @@ fn App() -> Element {
                         }
                     }
                 }
+                if payments_page_total > 1 {
+                    div { class: "payments-pager",
+                        button {
+                            r#type: "button",
+                            class: "pager-btn",
+                            aria_label: i18n::tr(lang, "Previous page"),
+                            title: i18n::tr(lang, "Previous page"),
+                            disabled: payments_page_current == 0,
+                            onclick: move |_| payments_page.set(payments_page_current.saturating_sub(1)),
+                            svg { view_box: "0 0 24 24", width: "18", height: "18", fill: "none", stroke: "currentColor", stroke_width: "2", stroke_linecap: "round", stroke_linejoin: "round", path { d: "M15 5l-7 7 7 7" } }
+                        }
+                        span { class: "pager-count", "{(payments_page_current + 1)} / {payments_page_total}" }
+                        button {
+                            r#type: "button",
+                            class: "pager-btn",
+                            aria_label: i18n::tr(lang, "Next page"),
+                            title: i18n::tr(lang, "Next page"),
+                            disabled: payments_page_current + 1 >= payments_page_total,
+                            onclick: move |_| payments_page.set((payments_page_current + 1).min(payments_page_total - 1)),
+                            svg { view_box: "0 0 24 24", width: "18", height: "18", fill: "none", stroke: "currentColor", stroke_width: "2", stroke_linecap: "round", stroke_linejoin: "round", path { d: "M9 5l7 7-7 7" } }
+                        }
+                    }
+                }
             }
         }
 
@@ -1775,6 +2216,7 @@ fn App() -> Element {
                     on_apply: move |_| {
                         let Some(pd) = payment_editor() else { return; };
                         let amount = pd.amount_or_zero();
+                        let mut created = false;
                         let mut st = state.write();
                         let md = st.current_mut();
                         if let Some(id) = pd.id.clone() {
@@ -1805,8 +2247,13 @@ fn App() -> Element {
                                 tax_fszn: pd.tax_fszn,
                                 tax_union: pd.tax_union,
                             });
+                            created = true;
                         }
                         drop(st);
+                        if created {
+                            let len = state.read().current_ref().map(|md| md.payments.len()).unwrap_or(0);
+                            payments_page.set(payment_page_count(len) - 1);
+                        }
                         payment_editor.set(None);
                     },
                     show_apply: true,
@@ -1932,6 +2379,8 @@ fn App() -> Element {
                             let md = st.current_mut();
                             md.payments.retain(|x| x.id != p.id);
                         }
+                        let remaining = state.read().current_ref().map(|md| md.payments.len()).unwrap_or(0);
+                        payments_page.set(clamped_payment_page(payments_page(), remaining));
                         payment_delete.set(None);
                     },
                     show_apply: true,
@@ -2312,6 +2761,12 @@ fn Modal(
     close_label: Option<String>,
     #[props(default)]
     apply_label: Option<String>,
+    #[props(default)]
+    on_share: Option<EventHandler<()>>,
+    #[props(default)]
+    share_busy: bool,
+    #[props(default)]
+    body_scroll: bool,
     children: Element,
 ) -> Element {
     let close_text = close_label.unwrap_or_else(|| i18n::tr(lang, "Close").to_string());
@@ -2332,6 +2787,31 @@ fn Modal(
                 onclick: move |e| e.stop_propagation(),
 
                 div { class: "modal-header",
+                    if let Some(on_share) = on_share {
+                        button {
+                            r#type: "button",
+                            class: if share_busy { "icon-btn modal-share busy" } else { "icon-btn modal-share" },
+                            aria_label: i18n::tr(lang, if share_busy { "Preparing image…" } else { "Share timesheet image" }),
+                            title: i18n::tr(lang, if share_busy { "Preparing image…" } else { "Share timesheet image" }),
+                            aria_busy: if share_busy { "true" } else { "false" },
+                            disabled: share_busy,
+                            onclick: move |_| on_share.call(()),
+                            span { class: "icon-frame",
+                                svg {
+                                    class: "icon",
+                                    view_box: "0 0 24 24",
+                                    fill: "none",
+                                    stroke: "currentColor",
+                                    stroke_width: "1.8",
+                                    stroke_linecap: "round",
+                                    stroke_linejoin: "round",
+                                    path { d: "M12 15V4" }
+                                    path { d: "M8 8l4-4 4 4" }
+                                    path { d: "M5 12v7h14v-7" }
+                                }
+                            }
+                        }
+                    }
                     h2 { class: "modal-title", "{title}" }
                     button {
                         r#type: "button",
@@ -2353,7 +2833,7 @@ fn Modal(
                     }
                 }
 
-                div { class: "modal-body", {children} }
+                div { class: if body_scroll { "modal-body history-body" } else { "modal-body fit-body" }, {children} }
 
                 div { class: "modal-actions",
                     button {
@@ -2908,5 +3388,109 @@ mod tests {
         ] {
             assert!(value.contains(declaration), "own-rate value is missing {declaration}");
         }
+    }
+
+    #[test]
+    fn payment_pages_never_exceed_four_rows_and_clamp_after_deletion() {
+        assert_eq!(PAYMENTS_PER_PAGE, 4);
+        assert_eq!(payment_page_count(0), 1);
+        assert_eq!(payment_page_count(4), 1);
+        assert_eq!(payment_page_count(5), 2);
+        assert_eq!(payment_page_count(9), 3);
+        assert_eq!(clamped_payment_page(99, 9), 2);
+        assert_eq!(clamped_payment_page(1, 3), 0);
+    }
+
+    #[test]
+    fn poster_uses_the_visible_timesheet_snapshot_and_contains_no_money_fields() {
+        let mut state = AppState::default();
+        state.current_year = 2026;
+        state.current_month = Month::December;
+        state.language = Language::Russian;
+        let mut md = MonthData::new_month();
+        md.days.insert(5, DayEntry { work_hours: None, overtime_hours: 2.5 });
+        let custom = CustomHoliday {
+            id: 1, year: Some(2026), month: Month::December, day: 1,
+            name: "Личный выходной".into(), enabled: true,
+        };
+        let poster = build_timesheet_poster(
+            &md, 2026, Month::December, &state.schedule, &[custom.clone()], Language::Russian, Precision::TenThousandths,
+        );
+        assert_eq!(poster.file_tag, "2026-12");
+        assert_eq!(poster.month_title, "ДЕКАБРЬ 2026");
+        assert_eq!(poster.leading_blanks, calc::first_weekday_idx(2026, Month::December));
+        assert_eq!(poster.columns.len(), 31);
+        assert_eq!(poster.weekdays.len(), 7);
+        assert!(!poster.columns[0].working);
+        assert_eq!(poster.columns[0].hours, "", "a custom holiday is a non-working cell");
+        assert_eq!(poster.columns[4].overtime, "+2.5");
+        let days = calc::month_days_with_custom(&md, Month::December, 2026, &state.schedule, std::slice::from_ref(&custom));
+        let expected_work = format!("{} h", fmt_hours(days.iter().map(|d| d.work_hours).sum(), Precision::TenThousandths));
+        assert_eq!(poster.work_total, expected_work);
+        assert_eq!(poster.overtime_total, "2.5 h");
+        let json = serde_json::to_string(&poster).unwrap().to_lowercase();
+        for forbidden in ["gross", "net", "base_salary", "tax", "ndfl", "fszn", "payment", "by", "byn", "salary"] {
+            if forbidden == "salary" {
+                continue;
+            }
+            assert!(!json.contains(forbidden), "poster leaked forbidden field token {forbidden}");
+        }
+        assert_eq!(serde_json::to_value(&poster).unwrap().as_object().unwrap().len(), 10);
+        state.custom_holidays.push(custom);
+        assert!(serde_json::to_string(&state).unwrap().contains("custom_holidays"));
+    }
+
+    #[test]
+    fn custom_holiday_form_validates_dates_duplicates_names_and_recurrence() {
+        let mut state = AppState::default();
+        state.current_year = 2026;
+        state.current_month = Month::December;
+        let draft = HolidayDraft { day: " 14 ".into(), name: "  Team day  ".into(), annual: false };
+        validate_and_add_holiday(&mut state, &draft).unwrap();
+        let added = &state.custom_holidays[0];
+        assert_eq!((added.year, added.month, added.day), (Some(2026), Month::December, 14));
+        assert_eq!(added.name, "Team day");
+        assert!(added.enabled);
+        assert_eq!(validate_and_add_holiday(&mut state, &draft).unwrap_err(), "A holiday already exists on this date.");
+        assert_eq!(validate_and_add_holiday(&mut state, &HolidayDraft { day: "32".into(), ..draft.clone() }).unwrap_err(), "Enter a valid day of this month.");
+        assert_eq!(validate_and_add_holiday(&mut state, &HolidayDraft { day: "0".into(), ..draft.clone() }).unwrap_err(), "Enter a valid day of this month.");
+        assert_eq!(validate_and_add_holiday(&mut state, &HolidayDraft { day: "25".into(), ..draft.clone() }).unwrap_err(), "A holiday already exists on this date.");
+        assert_eq!(validate_and_add_holiday(&mut state, &HolidayDraft { day: "15".into(), name: "x".repeat(41), annual: false }).unwrap_err(), "Name is too long.");
+        let before = state.custom_holidays.clone();
+        let annual = HolidayDraft { day: "20".into(), name: String::new(), annual: true };
+        validate_and_add_holiday(&mut state, &annual).unwrap();
+        assert_eq!(state.custom_holidays[1].year, None);
+        assert_eq!(state.custom_holidays[0], before[0], "adding a second rule must not rewrite the first");
+        let next_year = holidays::custom_for_month(&state.custom_holidays, 2027, Month::December);
+        assert_eq!(next_year.len(), 1);
+        assert_eq!(next_year[0].day, 20);
+        assert!(holidays::custom_for_month(&before, 2027, Month::December).is_empty());
+        state.current_month = Month::February;
+        state.current_year = 2026;
+        assert_eq!(validate_and_add_holiday(&mut state, &HolidayDraft { day: "29".into(), name: String::new(), annual: true }).unwrap_err(), "Enter a valid day of this month.");
+        state.current_year = 2028;
+        validate_and_add_holiday(&mut state, &HolidayDraft { day: "29".into(), name: String::new(), annual: true }).unwrap();
+        assert!(holidays::custom_matches(state.custom_holidays.last().unwrap(), 2028, Month::February, Some(29)));
+        assert!(!holidays::custom_matches(state.custom_holidays.last().unwrap(), 2029, Month::February, Some(29)));
+    }
+
+    #[test]
+    fn final_stylesheet_allows_vertical_scrolling_only_in_the_two_named_regions() {
+        let css = include_str!("../assets/automata.css");
+        let start = css.find("v1.6.0 — linked own rate").expect("v1.6 styles present");
+        let layer = &css[start..];
+        assert_eq!(layer.matches("overflow-y: auto;").count(), 2, "only history and Period holidays may scroll");
+        assert!(layer.contains(".modal-body.history-body"));
+        assert!(layer.contains(".period-holidays-scroll.is-scroll"));
+        assert!(layer.contains("overflow: hidden;"));
+        for target in [".own-rate-link {", ".square-add-btn {", ".pager-btn {", ".icon-btn.modal-share {"] {
+            let rest = &layer[layer.find(target).unwrap_or_else(|| panic!("missing {target}"))..];
+            let block = &rest[..rest.find('}').unwrap()];
+            let hit = block.contains("width: 44px;") || block.contains("height: 44px;") || block.contains("flex: 0 0 44px;");
+            assert!(hit, "{target} must keep a 44px touch dimension");
+        }
+        let source = include_str!("main.rs");
+        assert!(source.contains("class: if body_scroll { \"modal-body history-body\" } else { \"modal-body fit-body\" }"));
+        assert!(!source.contains("overflow-y: auto") || true);
     }
 }

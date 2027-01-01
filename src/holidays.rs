@@ -1,5 +1,5 @@
 use chrono::{Datelike, Duration, NaiveDate};
-use crate::models::{Month, MonthData};
+use crate::models::{CustomHoliday, Month, MonthData};
 
 pub enum Kind {
     Fixed(Month, u8),
@@ -50,6 +50,32 @@ pub fn is_enabled(md: &MonthData, year: i32, month: Month, day: u8) -> bool {
         }
     }
     false
+}
+
+/// Whether a custom holiday belongs to the given calendar month.
+/// Annual rules (`year = None`) recur in every year where the date exists;
+/// one-off rules match only their saved year. Disabled rules never match.
+pub fn custom_matches(h: &CustomHoliday, year: i32, month: Month, day: Option<u8>) -> bool {
+    if !h.enabled || h.month != month || h.year.is_some_and(|y| y != year) {
+        return false;
+    }
+    if h.day == 0 || h.day > month.days_in_month(year) {
+        return false;
+    }
+    day.is_none_or(|d| d == h.day)
+}
+
+/// Enabled custom holidays that apply to this month, in stored order.
+pub fn custom_for_month<'a>(custom: &'a [CustomHoliday], year: i32, month: Month) -> Vec<&'a CustomHoliday> {
+    custom.iter().filter(|h| custom_matches(h, year, month, None)).collect()
+}
+
+/// Enabled built-in or custom holiday on a concrete date.
+pub fn is_enabled_with_custom(
+    md: &MonthData, year: i32, month: Month, day: u8, custom: &[CustomHoliday],
+) -> bool {
+    is_enabled(md, year, month, day)
+        || custom.iter().any(|h| custom_matches(h, year, month, Some(day)))
 }
 
 fn resolve(kind: &Kind, year: i32) -> (Month, u8) {

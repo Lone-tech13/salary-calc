@@ -13,8 +13,8 @@ $ErrorActionPreference = 'Stop'
 $ProjectRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 $ExpectedPackage = 'io.github.lonetech13.salarycollector'
 $ExpectedAppName = 'Salary/collector'
-$ExpectedVersionCode = '7'
-$ExpectedVersionName = '1.5.1'
+ $ExpectedVersionCode = '8'
+ $ExpectedVersionName = '1.6.0'
 $ExpectedSignerSha256 = 'edbd67637e29fd7f2472b1a9da30af63d56088cf6fb634b0948c00c0f58efaa6'
 $Target = 'aarch64-linux-android'
 $Stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
@@ -215,6 +215,49 @@ function Set-AndroidManifestHardening {
         throw 'Manifest hardening did not install the no-backup dataExtractionRules.'
     }
     [IO.File]::WriteAllText($ManifestPath, $newRaw, (New-Object System.Text.UTF8Encoding($false)))
+}
+
+function Set-AndroidShareProvider {
+    param(
+        [Parameter(Mandatory = $true)][string]$ManifestPath
+    )
+    if (-not (Test-Path -LiteralPath $ManifestPath)) {
+        throw "Generated AndroidManifest.xml was not found at $ManifestPath."
+    }
+    $raw = [IO.File]::ReadAllText($ManifestPath)
+    if ($raw -match 'androidx\.core\.content\.FileProvider') {
+        throw 'Generated manifest already contains a FileProvider; refusing to add a duplicate.'
+    }
+    if ($raw -notmatch '</application>') {
+        throw 'Generated manifest has no closing application element for the share provider.'
+    }
+    $provider = @'
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/salary_share_paths" />
+        </provider>
+'@
+    $patched = $raw.Replace('</application>', $provider + "`r`n    </application>")
+    $document = New-Object System.Xml.XmlDocument
+    $document.LoadXml($patched)
+    $providers = @($document.GetElementsByTagName('provider'))
+    if ($providers.Count -ne 1) {
+        throw 'Share provider was not inserted exactly once.'
+    }
+    $node = $providers[0]
+    $androidNs = 'http://schemas.android.com/apk/res/android'
+    if ($node.GetAttribute('name', $androidNs) -ne 'androidx.core.content.FileProvider' -or
+        $node.GetAttribute('authorities', $androidNs) -ne '${applicationId}.fileprovider' -or
+        $node.GetAttribute('exported', $androidNs) -ne 'false' -or
+        $node.GetAttribute('grantUriPermissions', $androidNs) -ne 'true') {
+        throw 'Share provider attributes are not the expected non-exported FileProvider configuration.'
+    }
+    [IO.File]::WriteAllText($ManifestPath, $patched, (New-Object System.Text.UTF8Encoding($false)))
 }
 
 function Set-AndroidGradleVersion {
@@ -629,6 +672,7 @@ try {
     $generatedManifest = Join-Path $androidProjectDir 'app\src\main\AndroidManifest.xml'
     Set-AndroidManifestConfigChanges -ManifestPath $generatedManifest -ConfigChanges $RequiredConfigChanges
     Set-AndroidManifestHardening -ManifestPath $generatedManifest
+    Set-AndroidShareProvider -ManifestPath $generatedManifest
     Set-AndroidGradleVersion `
         -GradlePath (Join-Path $androidProjectDir 'app\build.gradle.kts') `
         -ExpectedApplicationId $ExpectedPackage `
@@ -638,15 +682,39 @@ try {
         -GeneratedResDir (Join-Path $androidProjectDir 'app\src\main\res') `
         -SourceResDir (Join-Path $ProjectRoot 'android\res')
     $mainActivitySource = Join-Path $ProjectRoot 'android\MainActivity.kt'
-    $generatedMainActivity = Join-Path $androidProjectDir 'app\src\main\kotlin\dev\dioxus\main\MainActivity.kt'
-    if (-not (Test-Path -LiteralPath $mainActivitySource)) {
-        throw "Android MainActivity source was not found at $mainActivitySource."
+    $generatedKotlinDir = Join-Path $androidProjectDir 'app\src\main\kotlin\dev\dioxus\main'
+    foreach ($sourceName in @('MainActivity.kt', 'TimesheetShare.kt')) {
+        $kotlinSource = Join-Path $ProjectRoot "android\$sourceName"
+        if (-not (Test-Path -LiteralPath $kotlinSource)) {
+            throw "Android Kotlin source was not found at $kotlinSource."
+        }
+        Copy-Item -LiteralPath $kotlinSource -Destination (Join-Path $generatedKotlinDir $sourceName) -Force
     }
-    Copy-Item -LiteralPath $mainActivitySource -Destination $generatedMainActivity -Force
+    $generatedMainActivity = Join-Path $generatedKotlinDir 'MainActivity.kt'
     $mainActivityText = Get-Content -LiteralPath $generatedMainActivity -Raw
     if ($mainActivityText -notmatch 'override\s+fun\s+onDestroy\s*\(' -or
         $mainActivityText -notmatch 'Process\.killProcess\s*\(\s*Process\.myPid\s*\(\s*\)\s*\)') {
         throw "MainActivity.kt was not copied correctly to $generatedMainActivity."
+    }
+    if ($mainActivityText -notmatch 'shareTimesheetPoster') {
+        throw 'MainActivity.kt is missing the timesheet share JNI entry point.'
+    }
+    $proguardPath = Join-Path $androidProjectDir 'app\proguard-rules.pro'
+    $shareKeepRules = @'
+
+# Salary/collector: Rust calls these members by name through JNI even in the
+# R8-minified release build.
+-keepclassmembers class dev.dioxus.main.MainActivity {
+    public int shareTimesheetPoster(java.lang.String);
+}
+-keep class dev.dioxus.main.TimesheetShare { *; }
+'@
+    if (-not (Test-Path -LiteralPath $proguardPath)) {
+        throw "Generated R8 rules were not found at $proguardPath."
+    }
+    $proguardText = Get-Content -LiteralPath $proguardPath -Raw
+    if ($proguardText -notmatch 'shareTimesheetPoster') {
+        [IO.File]::AppendAllText($proguardPath, $shareKeepRules, (New-Object System.Text.UTF8Encoding($false)))
     }
 
     # The launcher overlay moves foreground/background resources between

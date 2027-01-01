@@ -3118,3 +3118,463 @@ input:focus-visible {
 .own-overtime-rate .own-rate-hint { margin-top: 6px; overflow-wrap: anywhere; }
 .hourly-rate-ref { min-width: 0; }
 .language-toggle .preset-name { text-transform: none; }
+
+/* ==========================================================================
+   v1.6.0 — linked own rate, custom holidays, share, viewport-fit layout
+   ========================================================================== */
+
+:root { --header-h: 54px; }
+
+html, body {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    overscroll-behavior: none;
+}
+
+.app {
+    height: 100vh;
+    height: 100dvh;
+    min-height: 0;
+    max-height: 100dvh;
+    padding-bottom: calc(4px + env(safe-area-inset-bottom, 0px));
+    overflow: hidden;
+}
+
+.header {
+    flex: 0 0 54px;
+    height: 54px;
+}
+
+/* Main screen: keep every indicator, spend height on rhythm rather than on
+   decorative gaps. Interactive rows retain their 44px hit areas. */
+.workspace { margin-bottom: 2px; }
+.microbar { min-height: 25px; }
+.field-label { margin-bottom: 3px; }
+.input-column .hud { height: 44px; }
+.input-column .hud .unit { padding-bottom: 8px; }
+.earnings-grid { margin-top: 4px; }
+.overtime-module { margin-top: 4px; }
+.overtime-module { position: relative; z-index: 30; }
+.overtime-module .overtime-chips {
+    position: absolute;
+    top: calc(100% + 3px);
+    right: 0;
+    z-index: 40;
+    width: min(100%, 214px);
+    margin: 0;
+    padding: 4px;
+    background: #0b0b0d;
+    border: 1px solid rgba(255, 138, 31, 0.55);
+    clip-path: polygon(0 0, calc(100% - 9px) 0, 100% 9px, 100% 100%, 9px 100%, 0 calc(100% - 9px));
+}
+.tax-row.tax-btn { margin-top: 4px; }
+.stats { margin-top: 4px; }
+.summary-head { height: 14px; margin-bottom: 3px; }
+.stat-row { height: 22px; }
+.stat-row.hero,
+.stat-row.hero.pay-row { height: 44px; min-height: 44px; }
+.stat-row.overtime-pay-row { min-height: 44px; }
+.context-note { flex: 0 0 auto; min-height: 22px; font-size: 6.7px; }
+
+/* Hourly row disclosure */
+.stat-row.hero.hourly-row { cursor: pointer; }
+.hourly-details-toggle {
+    appearance: none;
+    -webkit-appearance: none;
+    margin: 0;
+    padding: 0;
+    color: inherit;
+    font: inherit;
+    letter-spacing: inherit;
+    text-transform: inherit;
+    background: transparent;
+    border: 0;
+    border-radius: 0;
+    cursor: pointer;
+}
+.hourly-details-toggle::after {
+    content: "▾";
+    margin-left: 1px;
+    color: var(--automata-accent);
+    font-family: var(--automata-display);
+    font-size: 8px;
+    line-height: 1;
+    transition: transform 0.15s ease;
+}
+.rate-details-open .hourly-details-toggle::after { transform: rotate(180deg); }
+.hourly-details-toggle:focus-visible { outline: 1px solid var(--automata-accent); outline-offset: -2px; }
+.mode-tag.linked-tag {
+    color: var(--automata-positive);
+    border-color: rgba(78, 211, 122, 0.5);
+}
+
+/* Own rate now lives inside the monthly summary, under the hourly row. */
+.own-rate-details {
+    padding: 5px 10px 6px;
+    background: linear-gradient(100deg, rgba(255, 138, 31, 0.055), rgba(255, 138, 31, 0.012) 62%, rgba(241, 241, 243, 0.018));
+    border-bottom: 1px solid rgba(255, 138, 31, 0.22);
+}
+.own-rate-details-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    height: 12px;
+    margin-bottom: 3px;
+}
+.own-rate-details-label {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    color: var(--automata-ink);
+    font-family: var(--automata-display);
+    font-size: 8.6px;
+    font-weight: 500;
+    line-height: 1;
+    letter-spacing: 0.12em;
+    white-space: nowrap;
+}
+.own-rate-details-label .sq { flex-basis: 3px; width: 3px; height: 3px; }
+.own-rate-link-state {
+    flex: 0 0 auto;
+    color: var(--automata-positive);
+    font-family: var(--automata-mono);
+    font-size: 6.4px;
+    line-height: 1;
+    letter-spacing: 0.08em;
+}
+.own-rate-controls {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+}
+.own-rate-hud {
+    flex: 1 1 auto;
+    width: auto;
+    height: 44px;
+    min-width: 0;
+    background: linear-gradient(110deg, rgba(255, 138, 31, 0.72), rgba(241, 241, 243, 0.24) 42%, rgba(241, 241, 243, 0.13));
+}
+.own-rate-hud .inner {
+    gap: 6px;
+    padding: 0 10px 0 13px;
+    background: linear-gradient(100deg, rgba(21, 18, 15, 0.98), rgba(11, 11, 13, 0.98));
+}
+.own-rate-hud .unit { padding-bottom: 8px; font-size: 7.8px; }
+.own-rate-hud .value,
+.own-rate-hud .own-rate-input {
+    flex: 1 1 auto;
+    width: 100%;
+    min-width: 0;
+    padding: 0;
+    color: var(--automata-ink);
+    font-family: var(--automata-display);
+    font-size: 27px;
+    font-weight: 300;
+    line-height: 1;
+    letter-spacing: 0.032em;
+    font-variant-numeric: tabular-nums;
+}
+.own-rate-hud .own-rate-value.linked {
+    display: flex;
+    align-items: center;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: var(--automata-accent-strong);
+}
+.own-rate-link {
+    display: grid;
+    flex: 0 0 44px;
+    place-items: center;
+    width: 44px;
+    height: 44px;
+    min-width: 44px;
+    padding: 0;
+    color: var(--automata-faint);
+    background: linear-gradient(110deg, rgba(20, 20, 23, 0.97), rgba(11, 11, 13, 0.97));
+    border: 1px solid rgba(241, 241, 243, 0.27);
+    border-radius: 0;
+    clip-path: polygon(0 0, calc(100% - 8px) 0, 100% 8px, 100% 100%, 8px 100%, 0 calc(100% - 8px));
+    cursor: pointer;
+    transition: color 0.15s ease, border-color 0.15s ease, background 0.15s ease, transform 0.1s ease;
+}
+.own-rate-link svg { display: block; width: 23px; height: 23px; }
+.own-rate-link:not(.active) svg { opacity: 0.32; }
+.own-rate-link:active { transform: scale(0.94); color: var(--automata-accent); }
+.own-rate-link.active {
+    color: var(--automata-accent);
+    background: rgba(255, 138, 31, 0.12);
+    border-color: rgba(255, 138, 31, 0.82);
+}
+.own-rate-link:focus-visible { outline: 1px solid var(--automata-accent); outline-offset: 2px; }
+.own-rate-details .own-rate-hint {
+    margin: 3px 1px 0;
+    color: var(--automata-muted);
+    font-size: 10px;
+    line-height: 1.25;
+    letter-spacing: 0.015em;
+}
+
+/* Share control in the modal header (left of the title). */
+.icon-btn.modal-share {
+    display: grid;
+    flex: 0 0 44px;
+    place-items: center;
+    width: 44px;
+    height: 44px;
+    margin: 0 0 0 -8px;
+    padding: 0;
+    color: var(--automata-accent);
+    background: transparent;
+    border: 0;
+    border-radius: 0;
+}
+.icon-btn.modal-share .icon-frame {
+    position: relative;
+    display: grid;
+    place-items: center;
+    width: 34px;
+    height: 34px;
+    color: inherit;
+    background: rgba(255, 138, 31, 0.07);
+    border: 1px solid rgba(255, 138, 31, 0.52);
+    clip-path: polygon(0 0, 100% 0, 100% calc(100% - 8px), calc(100% - 8px) 100%, 0 100%);
+    transition: transform 0.1s ease, background 0.15s ease;
+}
+.icon-btn.modal-share svg { display: block; width: 19px; height: 19px; }
+.icon-btn.modal-share:active .icon-frame { background: rgba(255, 138, 31, 0.17); transform: scale(0.95); }
+.icon-btn.modal-share[disabled] { opacity: 0.55; }
+.share-error, .norm-error.holiday-error {
+    margin: 5px 0 0;
+    color: var(--automata-accent-strong);
+    font-family: var(--automata-display);
+    font-size: 12px;
+    line-height: 1.3;
+}
+
+/* Custom holidays and square add buttons. */
+.period-holidays-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    min-height: 44px;
+    margin-top: 4px;
+}
+.modal .period-holidays-head h4 { flex: 1 1 auto; margin: 0; }
+.square-add-btn {
+    display: grid;
+    flex: 0 0 44px;
+    place-items: center;
+    width: 44px;
+    height: 44px;
+    padding: 0;
+    color: var(--automata-accent);
+    background: rgba(255, 138, 31, 0.07);
+    border: 1px solid rgba(255, 138, 31, 0.58);
+    border-radius: 0;
+    clip-path: polygon(0 0, calc(100% - 8px) 0, 100% 8px, 100% 100%, 8px 100%, 0 calc(100% - 8px));
+    transition: transform 0.1s ease, background 0.15s ease;
+}
+.square-add-btn:active { background: rgba(255, 138, 31, 0.18); transform: scale(0.94); }
+.square-add-btn svg { display: block; width: 18px; height: 18px; }
+.modal .period-holidays-hint { margin: -2px 0 2px; font-size: 10.5px; line-height: 1.25; }
+.period-holidays-list, .period-holidays-scroll { min-height: 0; }
+.period-holidays-scroll.is-scroll {
+    max-height: 90px;
+    overflow-x: hidden;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: thin;
+    scrollbar-color: rgba(255, 138, 31, 0.55) transparent;
+}
+.modal .holiday-row {
+    min-height: 44px;
+    padding: 3px 2px;
+    font-size: 13px;
+    gap: 9px;
+}
+.holiday-row-label {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+.holiday-row.custom { justify-content: space-between; gap: 4px; }
+.holiday-custom-check {
+    display: flex;
+    flex: 1 1 auto;
+    align-items: center;
+    gap: 9px;
+    min-width: 0;
+    min-height: 38px;
+    cursor: pointer;
+}
+.holiday-yearly-tag {
+    flex: 0 0 auto;
+    margin-left: auto;
+    padding: 2px 4px;
+    color: var(--automata-accent);
+    font-family: var(--automata-mono);
+    font-size: 6px;
+    line-height: 1;
+    letter-spacing: 0.06em;
+    border: 1px solid rgba(255, 138, 31, 0.42);
+}
+.holiday-delete-btn {
+    display: grid;
+    flex: 0 0 42px;
+    place-items: center;
+    width: 42px;
+    height: 42px;
+    padding: 0;
+    color: var(--automata-muted);
+    background: transparent;
+    border: 0;
+    border-radius: 0;
+}
+.holiday-delete-btn:active { color: var(--automata-negative); }
+.holiday-delete-btn svg { display: block; width: 16px; height: 16px; }
+.modal .holiday-reset-btn { min-height: 36px; margin-top: 4px; padding: 5px 10px; font-size: 10px; }
+.holiday-form-context {
+    display: flex;
+    justify-content: space-between;
+    margin: 0 0 6px;
+    color: var(--automata-accent);
+    font-family: var(--automata-mono);
+    font-size: 9px;
+    letter-spacing: 0.08em;
+}
+.holiday-form-grid { display: flex; flex-direction: column; gap: 0; }
+.holiday-form-grid .field.small { width: 100%; margin-bottom: 5px; padding-right: 10px; padding-left: 10px; gap: 8px; }
+.holiday-form-grid .field-prefix { flex: 0 0 112px; font-size: 9.3px; line-height: 1.15; letter-spacing: 0.05em; }
+.holiday-form-grid .field.small input { font-size: 17px; }
+.modal .holiday-form-grid + .precision-row { min-height: 44px; margin: 0 0 2px; }
+.holiday-form-hint { margin: 2px 0 0 !important; font-size: 10px !important; line-height: 1.25 !important; }
+
+/* Other payments pager — fixed rows, no scrolling. */
+.payments-pager {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    min-height: 44px;
+    margin-top: 4px;
+    border-top: 1px solid rgba(241, 241, 243, 0.08);
+}
+.pager-btn {
+    display: grid;
+    flex: 0 0 44px;
+    place-items: center;
+    width: 44px;
+    height: 44px;
+    padding: 0;
+    color: var(--automata-accent);
+    background: transparent;
+    border: 0;
+    border-radius: 0;
+}
+.pager-btn svg { display: block; width: 18px; height: 18px; }
+.pager-btn:active { color: var(--automata-accent-strong); }
+.pager-btn[disabled] { color: var(--automata-faint); opacity: 0.45; }
+.pager-count {
+    color: var(--automata-muted);
+    font-family: var(--automata-mono);
+    font-size: 9px;
+    letter-spacing: 0.08em;
+}
+
+/* Modal shell: fit windows by construction; only explicit opt-in regions
+   below are allowed to scroll. */
+.overlay {
+    align-items: center;
+    padding: 4px 10px calc(6px + env(safe-area-inset-bottom, 0px));
+}
+.modal {
+    max-height: calc(100vh - var(--header-h) - 12px);
+    max-height: calc(100dvh - var(--header-h) - 12px);
+}
+.modal-header { padding: 5px 10px 4px 16px; gap: 8px; }
+.modal-title { font-size: 19px; line-height: 1.12; letter-spacing: 0.055em; }
+.icon-btn.modal-close { width: 44px; height: 44px; flex-basis: 44px; margin-right: -4px; }
+.modal-body { padding: 6px 14px 8px; overflow: hidden; }
+.modal-body h4 { margin: 8px 0 4px; font-size: 9.5px; line-height: 12px; }
+.modal-body h4:first-child { margin-top: 2px; }
+.modal-actions { padding: 6px 14px calc(6px + env(safe-area-inset-bottom, 0px)); gap: 7px; }
+.modal-actions .btn, .modal-body .btn { min-height: 44px; padding: 6px 10px; font-size: 11px; }
+.modal .hint { margin: 3px 0 5px; font-size: 11.5px; line-height: 1.3; }
+.modal .field { min-height: 44px; padding: 2px 10px; gap: 8px; }
+.modal .field.small { min-height: 44px; margin-bottom: 5px; padding: 2px 10px; }
+.modal .field input { padding: 6px 0; font-size: 18px; }
+.modal .field.small input { font-size: 18px; }
+.modal .check-row { min-height: 44px; padding: 4px 2px; }
+.modal .preset-list { margin: 5px 0 7px; }
+.modal .preset-row { min-height: 44px; padding: 5px 10px; }
+.modal .settings-list { margin-top: 4px; }
+.modal .settings-row { min-height: 46px; padding: 5px 8px; }
+.modal .settings-row-desc { line-height: 1.2; }
+.modal .ts-weekdays { margin: 3px 0 4px; }
+.modal .ts-grid { gap: 3px; }
+.modal .ts-cell, .modal .ts-blank { min-height: 48px; }
+.modal .ts-cell { padding: 2px 0; }
+.modal .ts-summary { gap: 3px; margin-top: 7px; padding-top: 6px; }
+.modal .freq-list { gap: 4px; }
+.modal .freq-option { min-height: 44px; }
+.modal .freq-list { grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 3px; margin-bottom: 5px; }
+.modal .freq-option { padding: 4px 2px; font-size: 10px; line-height: 1.08; letter-spacing: 0.025em; }
+.modal .custom-cal { margin: 0 0 3px; }
+.modal .custom-cal .hint { margin: 1px 0 2px; font-size: 11px; }
+.modal .custom-cal .ts-weekdays { margin: 1px 0 2px; }
+.modal .custom-cal .ts-grid { gap: 2px; }
+.modal .tax-pick-list { margin: 0 0 2px; gap: 0 12px; }
+.modal .tax-pick-list .check-row { min-height: 40px; }
+
+/* Working-hours basis: compact cards keep every explanation visible. */
+.modal .hours-month { padding: 1px 0 4px; }
+.modal .hours-intro { margin: 5px 0 5px; font-size: 11px; line-height: 1.3; }
+.modal .hours-options { gap: 5px; }
+.modal .hours-option {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    grid-template-areas:
+        "head head"
+        "value note"
+        "source source";
+    align-items: center;
+    gap: 2px 9px;
+    min-height: 44px;
+    padding: 6px 10px;
+}
+.modal .hours-option-head { grid-area: head; }
+.modal .hours-option-title { font-size: 10px; line-height: 1.15; }
+.modal .hours-option-mark { flex-basis: 18px; width: 18px; height: 18px; font-size: 10px; }
+.modal .hours-option-value { grid-area: value; font-size: 24px; line-height: 1; white-space: nowrap; }
+.modal .hours-option-note { grid-area: note; font-size: 10.5px; line-height: 1.22; }
+.modal .hours-option-source { grid-area: source; margin-top: 0; font-size: 7px; line-height: 1.25; }
+.modal .hours-norm-warning { padding: 5px 8px; font-size: 10.5px; line-height: 1.3; }
+.modal .norm-tools { gap: 0 6px; }
+.modal .norm-tool-btn { min-height: 44px; font-size: 8.5px; }
+.modal .norm-editor { padding: 6px 9px 7px; }
+.modal .norm-editor-hint { margin: 0 0 4px; font-size: 10.5px; line-height: 1.25; }
+.modal .norm-error { margin-top: 4px; font-size: 11px; line-height: 1.25; }
+.modal .norm-actions { gap: 6px; margin-top: 5px; }
+.modal .hours-footnote { margin: 5px 0 0; padding-top: 5px; font-size: 10.5px; line-height: 1.3; }
+
+/* Target-mode status stays inside the static summary even when expanded. */
+.rate-mode-bar { min-height: 26px; height: 26px; padding: 0 4px 0 10px; overflow: visible; }
+.manual-gross-btn { margin: -9px 0; }
+.rate-mode-warning { padding: 3px 10px; font-size: 6.6px; line-height: 1.3; }
+.modal .payment-row { min-height: 46px; padding: 1px 0; }
+.modal .payments-toolbar { margin: 0 0 2px; }
+.modal .payments-sep { margin: 1px 0 2px; }
+.modal-body.history-body {
+    overflow-x: hidden;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    -webkit-overflow-scrolling: touch;
+}

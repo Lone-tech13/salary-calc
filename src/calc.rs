@@ -1,7 +1,7 @@
 use chrono::{Datelike, NaiveDate, Weekday};
 use std::collections::BTreeMap;
 use crate::models::{
-    AppState, DayEntry, HoursBasis, Month, MonthData, Payment, PaymentFrequency, Precision,
+    AppState, CustomHoliday, DayEntry, HoursBasis, Month, MonthData, Payment, PaymentFrequency, Precision,
     TaxSettings, WorkSchedule,
 };
 use crate::holidays;
@@ -26,6 +26,9 @@ pub enum OvertimeRateSource {
     ManualGrossRate,
     /// Base accrual without a user-supplied rate: hours are tracked, pay is zero.
     Unpaid,
+    /// Opt-in automatic mode: own rate mirrors the calculated regular GROSS
+    /// hourly rate instead of using the saved manual entry.
+    LinkedToHourly,
 }
 
 pub struct Stats {
@@ -247,10 +250,17 @@ impl DayInfo {
 fn make_day_info(
     md: &MonthData, month: Month, year: i32, schedule: &WorkSchedule, day: u8,
 ) -> DayInfo {
+    make_day_info_with_custom(md, month, year, schedule, day, &[])
+}
+
+fn make_day_info_with_custom(
+    md: &MonthData, month: Month, year: i32, schedule: &WorkSchedule, day: u8,
+    custom: &[CustomHoliday],
+) -> DayInfo {
     let date = NaiveDate::from_ymd_opt(year, month.index() + 1, day as u32)
         .expect("day belongs to the month");
     let wi = weekday_idx(date.weekday());
-    let holiday = holidays::is_enabled(md, year, month, day);
+    let holiday = holidays::is_enabled_with_custom(md, year, month, day, custom);
     let entry = md.days.get(&day);
     // Weekends and enabled holidays default to zero hours; only weekdays take hours from the weekly schedule.
     let default_work = if holiday || wi >= 5 { 0.0 } else { schedule.hours[wi] as f64 };
@@ -267,8 +277,15 @@ fn make_day_info(
 }
 
 pub fn month_days(md: &MonthData, month: Month, year: i32, schedule: &WorkSchedule) -> Vec<DayInfo> {
+    month_days_with_custom(md, month, year, schedule, &[])
+}
+
+pub fn month_days_with_custom(
+    md: &MonthData, month: Month, year: i32, schedule: &WorkSchedule,
+    custom: &[CustomHoliday],
+) -> Vec<DayInfo> {
     (1..=month.days_in_month(year))
-        .map(|day| make_day_info(md, month, year, schedule, day))
+        .map(|day| make_day_info_with_custom(md, month, year, schedule, day, custom))
         .collect()
 }
 
@@ -286,13 +303,24 @@ pub fn resolve_average_norm_with_precision(
     overrides: &BTreeMap<i32, f64>,
     precision: Precision,
 ) -> AverageNorm {
+    resolve_average_norm_with_custom(year, months, schedule, overrides, precision, &[])
+}
+
+pub fn resolve_average_norm_with_custom(
+    year: i32,
+    months: &BTreeMap<String, MonthData>,
+    schedule: &WorkSchedule,
+    overrides: &BTreeMap<i32, f64>,
+    precision: Precision,
+    custom: &[CustomHoliday],
+) -> AverageNorm {
     let mut annual_decimal = Decimal::ZERO;
     for month in Month::ALL {
         let mut calendar = MonthData::new_default();
         if let Some(saved) = months.get(&AppState::month_key(year, month)) {
             calendar.holiday_overrides = saved.holiday_overrides.clone();
         }
-        annual_decimal += month_days(&calendar, month, year, schedule)
+        annual_decimal += month_days_with_custom(&calendar, month, year, schedule, custom)
             .iter()
             .fold(Decimal::ZERO, |sum, day| sum + decimal_from_f64(day.work_hours));
     }
@@ -516,9 +544,9 @@ fn decimal_accounted_hours(md: &MonthData, actual: Decimal, average_hours: f64) 
 pub fn derive_gross_for_hourly_target(
     md: &MonthData, month: Month, year: i32,
     schedule: &WorkSchedule, tax: &TaxSettings, average_month_hours: f64,
-    precision: Precision,
+    precision: Precision, custom_holidays: &[CustomHoliday],
 ) -> Option<Decimal> {
-    if manual_overtime_rate(md, precision).is_some() {
+    if effective_manual_overtime_rate(md, precision).is_some() {
         return None;
     }
     let raw_target = md.net_hourly_target?;
@@ -527,7 +555,7 @@ pub fn derive_gross_for_hourly_target(
     }
     let target = round_decimal(decimal_from_f64(raw_target), precision);
     if target <= Decimal::ZERO { return None; }
-    let days = month_days(md, month, year, schedule);
+    let days = month_days_with_custom(md, month, year, schedule, custom_holidays);
     let actual_working_hours = decimal_hours(&days, precision, false);
     let overtime_hours = decimal_hours(&days, precision, true);
     let working_hours = decimal_accounted_hours(md, actual_working_hours, average_month_hours);
@@ -554,17 +582,29 @@ fn manual_overtime_rate(md: &MonthData, precision: Precision) -> Option<Decimal>
     (rate > Decimal::ZERO).then_some(rate)
 }
 
+/// A stored manual rate only drives the calculation while automatic linking
+/// to the regular GROSS hourly rate is off. Linking never deletes the manual
+/// text; it merely pauses it.
+fn effective_manual_overtime_rate(md: &MonthData, precision: Precision) -> Option<Decimal> {
+    if md.link_own_rate_to_hourly {
+        None
+    } else {
+        manual_overtime_rate(md, precision)
+    }
+}
+
 pub fn compute(state: &AppState) -> Stats {
     let empty = MonthData::new_month();
     let md = state.current_ref().unwrap_or(&empty);
-    let average = resolve_average_norm_with_precision(
+    let average = resolve_average_norm_with_custom(
         state.current_year,
         &state.months,
         &state.schedule,
         &state.average_norms,
         state.precision,
+        &state.custom_holidays,
     );
-    compute_for_precision(
+    compute_for_precision_with_custom(
         md,
         state.current_month,
         state.current_year,
@@ -572,6 +612,7 @@ pub fn compute(state: &AppState) -> Stats {
         &state.tax,
         average.monthly_hours,
         state.precision,
+        &state.custom_holidays,
     )
 }
 
@@ -580,11 +621,20 @@ pub fn compute_for_precision(
     schedule: &WorkSchedule, tax: &TaxSettings, average_month_hours: f64,
     precision: Precision,
 ) -> Stats {
+    compute_for_precision_with_custom(md, month, year, schedule, tax, average_month_hours, precision, &[])
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn compute_for_precision_with_custom(
+    md: &MonthData, month: Month, year: i32,
+    schedule: &WorkSchedule, tax: &TaxSettings, average_month_hours: f64,
+    precision: Precision, custom_holidays: &[CustomHoliday],
+) -> Stats {
     let rounded = |value: Decimal| round_decimal(value, precision);
     let released = |value: Decimal| decimal_to_f64(rounded(value));
     let base_salary = rounded(decimal_unsigned_or_zero(&md.base_salary));
     let manual_gross = rounded(decimal_unsigned_or_zero(&md.gross_salary));
-    let custom_rate = manual_overtime_rate(md, precision);
+    let custom_rate = effective_manual_overtime_rate(md, precision);
     let target_active = md.net_hourly_target.is_some() && custom_rate.is_none();
     let manual_total_entered = !md.gross_salary.trim().is_empty();
     let income_mode = if target_active {
@@ -594,7 +644,8 @@ pub fn compute_for_precision(
     } else {
         IncomeMode::BaseAccrual
     };
-    let days = month_days(md, month, year, schedule);
+    let linked = md.link_own_rate_to_hourly;
+    let days = month_days_with_custom(md, month, year, schedule, custom_holidays);
     let working_days = days.iter().filter(|day| day.work_hours > 0.0).count() as u32;
     let actual_hours = decimal_hours(&days, precision, false);
     let working_hours = decimal_accounted_hours(md, actual_hours, average_month_hours);
@@ -608,12 +659,35 @@ pub fn compute_for_precision(
     } else {
         DecimalPayments::default()
     };
-    let manual_overtime_raw = custom_rate
-        .map(|rate| overtime_hours * rate * overtime_rate_decimal)
-        .unwrap_or(Decimal::ZERO);
+    // Linked rates are derived from guard-digit Decimal arithmetic and are
+    // never written back into the manual input. HourlyTarget keeps its
+    // existing weighted derivation and only mirrors its regular gross rate.
+    let linked_rate_raw = if linked {
+        match income_mode {
+            IncomeMode::BaseAccrual if working_hours > Decimal::ZERO => {
+                Some((base_salary / working_hours).max(Decimal::ZERO))
+            }
+            IncomeMode::ManualGross if working_hours > Decimal::ZERO && weighted_hours > Decimal::ZERO => {
+                let payments_gross = decimal_payments(
+                    md, &days, month.days_in_month(year), tax, precision,
+                ).gross;
+                Some(max_zero(manual_gross - payments_gross) / weighted_hours)
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let manual_overtime_raw = match (custom_rate, linked_rate_raw) {
+        (_, Some(rate)) => overtime_hours * rate * overtime_rate_decimal,
+        (Some(rate), None) => overtime_hours * rate * overtime_rate_decimal,
+        (None, None) => Decimal::ZERO,
+    };
     let manual_overtime_gross = rounded(manual_overtime_raw);
     let derived_gross = if income_mode == IncomeMode::HourlyTarget {
-        derive_gross_for_hourly_target(md, month, year, schedule, tax, average_month_hours, precision)
+        derive_gross_for_hourly_target(
+            md, month, year, schedule, tax, average_month_hours, precision, custom_holidays,
+        )
     } else {
         None
     };
@@ -642,20 +716,26 @@ pub fn compute_for_precision(
     let tr = if has_gross { decimal_taxes(salary_part, tax) } else { DecimalTaxes::default() };
 
     let salary_factor = decimal_salary_factor(tax);
-    let overtime_rate_source = match income_mode {
-        IncomeMode::BaseAccrual if custom_rate.is_some() => OvertimeRateSource::ManualGrossRate,
-        IncomeMode::BaseAccrual => OvertimeRateSource::Unpaid,
-        IncomeMode::ManualGross if custom_rate.is_some() => OvertimeRateSource::ManualGrossRate,
-        _ => OvertimeRateSource::DerivedShare,
+    let overtime_rate_source = if linked {
+        OvertimeRateSource::LinkedToHourly
+    } else {
+        match income_mode {
+            IncomeMode::BaseAccrual if custom_rate.is_some() => OvertimeRateSource::ManualGrossRate,
+            IncomeMode::BaseAccrual => OvertimeRateSource::Unpaid,
+            IncomeMode::ManualGross if custom_rate.is_some() => OvertimeRateSource::ManualGrossRate,
+            _ => OvertimeRateSource::DerivedShare,
+        }
     };
     let component_mode = income_mode == IncomeMode::BaseAccrual
-        || (income_mode == IncomeMode::ManualGross && custom_rate.is_some());
+        || (income_mode == IncomeMode::ManualGross && (custom_rate.is_some() || linked));
     let (
         gross_rate_raw, net_rate_raw, working_pay_raw, hours_gross_pool, hours_net_pool_value,
         overtime_gross_raw, overtime_net_raw,
     ) = if component_mode {
         let regular_pool = if income_mode == IncomeMode::BaseAccrual {
             base_salary
+        } else if let Some(rate) = linked_rate_raw {
+            rate * working_hours
         } else {
             max_zero(gross_decimal - payments.gross - manual_overtime_gross)
         };
@@ -793,6 +873,14 @@ pub fn set_manual_overtime_with_precision(
     md: &mut MonthData, month: Month, year: i32, schedule: &WorkSchedule, target: f64,
     precision: Precision,
 ) {
+    set_manual_overtime_with_custom(md, month, year, schedule, target, precision, &[])
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn set_manual_overtime_with_custom(
+    md: &mut MonthData, month: Month, year: i32, schedule: &WorkSchedule, target: f64,
+    precision: Precision, custom_holidays: &[CustomHoliday],
+) {
     let round = |value: f64| crate::precision::round_f64(value, precision);
     let unit = 10_f64.powi(-(precision.decimals() as i32));
     let target = if target.is_finite() { round(target.max(0.0)) } else { 0.0 };
@@ -819,7 +907,7 @@ pub fn set_manual_overtime_with_precision(
         let mut remaining = round(target - current);
         for day in 1..=days_in_month {
             if remaining <= 0.0 { break; }
-            let info = make_day_info(md, month, year, schedule, day);
+            let info = make_day_info_with_custom(md, month, year, schedule, day, custom_holidays);
             if !info.is_working() { continue; }
             let limit = overtime_day_limit(year, month, day);
             let existing = md.days.get(&day).map(|e| e.overtime_hours.max(0.0)).unwrap_or(0.0).min(limit);
@@ -2226,5 +2314,162 @@ mod tests {
         assert_eq!(md.days[&1].work_hours, Some(8.0));
         assert!(!clamp_overtime(&mut md, Month::March, 2027));
         assert!(!overtime_needs_clamp(&md, Month::March, 2027));
+    }
+
+    #[test]
+    fn linked_own_rate_follows_regular_gross_hourly_and_updates_overtime() {
+        let schedule = WorkSchedule::default();
+        let tax = TaxSettings::default();
+        let mut md = MonthData::new_default();
+        md.base_salary = "2350".into();
+        md.overtime_preset = OvertimeRatePreset::X2;
+        md.overtime_custom = 2.0;
+        md.days.insert(1, DayEntry { work_hours: None, overtime_hours: 1.0 });
+        md.link_own_rate_to_hourly = true;
+        md.overtime_gross_rate = "999".into();
+        let s = compute_for(&md, Month::December, 2026, &schedule, &tax, 0.0);
+        assert_eq!(s.income_mode, IncomeMode::BaseAccrual);
+        assert_eq!(s.overtime_rate_source, OvertimeRateSource::LinkedToHourly);
+        let rate = 2350.0 / s.working_hours;
+        assert!((s.gross_hourly_rate - rate).abs() < 0.0001);
+        approx(s.overtime_pay, rate * 2.0);
+        approx(s.gross, 2350.0 + rate * 2.0);
+        approx(s.net, s.gross - s.ndfl - s.fszen - s.union - s.payments_tax);
+        assert_eq!(md.overtime_gross_rate, "999", "derived value is never written back");
+
+        md.base_salary = "4700".into();
+        let doubled = compute_for(&md, Month::December, 2026, &schedule, &tax, 0.0);
+        assert!((doubled.gross_hourly_rate - 2.0 * s.gross_hourly_rate).abs() < 0.0002);
+        assert!((doubled.overtime_pay - 2.0 * s.overtime_pay).abs() < 0.0002);
+
+        md.overtime_preset = OvertimeRatePreset::Custom;
+        md.overtime_custom = 1.25;
+        let changed = compute_for(&md, Month::December, 2026, &schedule, &tax, 0.0);
+        approx(changed.overtime_pay, doubled.gross_hourly_rate * 1.25);
+        approx(changed.gross, 4700.0 + changed.overtime_pay);
+    }
+
+    #[test]
+    fn linked_manual_gross_keeps_totals_and_matches_its_own_gross_rate() {
+        let schedule = WorkSchedule::default();
+        let tax = TaxSettings::default();
+        let mut md = MonthData::new_default();
+        md.base_salary = "1000".into();
+        md.gross_salary = "1600".into();
+        md.overtime_preset = OvertimeRatePreset::X15;
+        md.overtime_custom = 1.5;
+        md.days.insert(5, DayEntry { work_hours: None, overtime_hours: 5.0 });
+        let before = compute_for(&md, Month::December, 2026, &schedule, &tax, 0.0);
+        md.link_own_rate_to_hourly = true;
+        md.overtime_gross_rate = "10".into();
+        let linked = compute_for(&md, Month::December, 2026, &schedule, &tax, 0.0);
+        assert_eq!(linked.income_mode, IncomeMode::ManualGross);
+        assert_eq!(linked.overtime_rate_source, OvertimeRateSource::LinkedToHourly);
+        assert_eq!(linked.gross, before.gross);
+        assert_eq!(linked.net, before.net);
+        assert_eq!(linked.ndfl, before.ndfl);
+        assert_eq!(linked.fszen, before.fszen);
+        let rate = (1600.0 - linked.payments_gross) / (linked.working_hours + 7.5);
+        assert!((linked.gross_hourly_rate - rate).abs() < 0.0001);
+        assert!((linked.overtime_pay - linked.gross_hourly_rate * 7.5).abs() < 0.02);
+        assert!((linked.working_hours_pay - linked.gross_hourly_rate * linked.working_hours).abs() < 0.02);
+        approx(linked.working_hours_pay + linked.overtime_pay, 1600.0);
+        assert!(linked.net_hourly_rate > 0.0);
+        assert!(linked.gross_hourly_rate.is_finite());
+    }
+
+    #[test]
+    fn linked_target_stays_a_target_and_manual_rate_returns_when_unlinked() {
+        let schedule = WorkSchedule::default();
+        let tax = TaxSettings::default();
+        let mut md = MonthData::new_default();
+        md.base_salary = "1000".into();
+        md.gross_salary = "1600".into();
+        md.net_hourly_target = Some(15.0);
+        let target_reference = compute_for(&md, Month::December, 2026, &schedule, &tax, 0.0);
+        md.overtime_gross_rate = "10".into();
+        let paused_reference = compute_for(&md, Month::December, 2026, &schedule, &tax, 0.0);
+        md.link_own_rate_to_hourly = true;
+        let linked = compute_for(&md, Month::December, 2026, &schedule, &tax, 0.0);
+        assert_eq!(linked.income_mode, IncomeMode::HourlyTarget);
+        assert!(linked.gross_derived);
+        assert_eq!(linked.overtime_rate_source, OvertimeRateSource::LinkedToHourly);
+        assert_eq!(linked.gross, target_reference.gross);
+        assert_eq!(linked.net, target_reference.net);
+        assert_eq!(linked.gross_hourly_rate, target_reference.gross_hourly_rate);
+        assert_eq!(md.overtime_gross_rate, "10");
+        md.link_own_rate_to_hourly = false;
+        let restored = compute_for(&md, Month::December, 2026, &schedule, &tax, 0.0);
+        assert_eq!(restored.income_mode, IncomeMode::ManualGross);
+        assert_eq!(restored.gross, paused_reference.gross);
+        assert_eq!(restored.net, paused_reference.net);
+    }
+
+    #[test]
+    fn linked_rate_is_finite_for_zero_hours_zero_income_and_no_overtime() {
+        let schedule = WorkSchedule::default();
+        let tax = TaxSettings::default();
+        let mut md = MonthData::new_default();
+        md.link_own_rate_to_hourly = true;
+        for (base, gross) in [("", ""), ("0", ""), ("1000", "0"), ("1000", "1600")] {
+            md.base_salary = base.into();
+            md.gross_salary = gross.into();
+            let s = compute_for(&md, Month::December, 2026, &schedule, &tax, 0.0);
+            assert!(s.gross_hourly_rate.is_finite() && s.gross_hourly_rate >= 0.0);
+            assert!(s.net_hourly_rate.is_finite() && s.net_hourly_rate >= 0.0);
+            assert!(s.overtime_pay.is_finite() && s.overtime_pay >= 0.0);
+        }
+        let mut zero_hours = MonthData::new_default();
+        zero_hours.link_own_rate_to_hourly = true;
+        zero_hours.gross_salary = "1600".into();
+        zero_hours.days.insert(1, DayEntry { work_hours: Some(0.0), overtime_hours: 1.0 });
+        let empty = compute_for(&zero_hours, Month::December, 2026, &WorkSchedule { hours: [0.0; 7] }, &tax, 0.0);
+        assert_eq!(empty.gross_hourly_rate, 0.0);
+        assert_eq!(empty.overtime_pay, 0.0);
+    }
+
+    #[test]
+    fn custom_holidays_are_non_working_and_can_be_one_off_or_annual() {
+        let schedule = WorkSchedule::default();
+        let md = MonthData::new_default();
+        let one_off = CustomHoliday {
+            id: 1, year: Some(2026), month: Month::December, day: 1,
+            name: "Personal day".into(), enabled: true,
+        };
+        let base = month_days(&md, Month::December, 2026, &schedule);
+        let with = month_days_with_custom(&md, Month::December, 2026, &schedule, &[one_off.clone()]);
+        assert!(with[0].holiday);
+        assert_eq!(with[0].work_hours, 0.0);
+        assert_eq!(base.iter().map(|d| d.work_hours).sum::<f64>() - with.iter().map(|d| d.work_hours).sum::<f64>(), 8.0);
+        assert!(!month_days_with_custom(&md, Month::December, 2027, &schedule, &[one_off.clone()])[0].holiday);
+        let annual = CustomHoliday { year: None, ..one_off.clone() };
+        assert!(month_days_with_custom(&md, Month::December, 2027, &schedule, &[annual])[0].holiday);
+        let disabled = CustomHoliday { enabled: false, ..one_off.clone() };
+        assert!(!month_days_with_custom(&md, Month::December, 2026, &schedule, &[disabled])[0].holiday);
+
+        let precision = Precision::TenThousandths;
+        let empty = BTreeMap::new();
+        let overrides = BTreeMap::new();
+        let baseline = resolve_average_norm_with_custom(2026, &empty, &schedule, &overrides, precision, &[]);
+        let changed = resolve_average_norm_with_custom(2026, &empty, &schedule, &overrides, precision, &[one_off]);
+        assert_eq!(baseline.annual_hours, 2032.0);
+        assert_eq!(changed.annual_hours, 2024.0);
+        assert_eq!(changed.monthly_hours, 168.6667);
+    }
+
+    #[test]
+    fn custom_holiday_is_skipped_when_distributing_overtime_and_affects_periodicity() {
+        let schedule = WorkSchedule::default();
+        let holiday = CustomHoliday {
+            id: 7, year: Some(2026), month: Month::December, day: 1,
+            name: String::new(), enabled: true,
+        };
+        let mut md = MonthData::new_default();
+        set_manual_overtime_with_custom(&mut md, Month::December, 2026, &schedule, 4.0, Precision::TenThousandths, &[holiday.clone()]);
+        assert!(!md.days.contains_key(&1), "holiday must not receive overtime");
+        assert_eq!(md.days.get(&2).map(|d| d.overtime_hours), Some(4.0));
+        let days = month_days_with_custom(&md, Month::December, 2026, &schedule, &[holiday]);
+        assert!(days[0].is_weekend_for_periodicity());
+        assert!(!days[0].is_working());
     }
 }

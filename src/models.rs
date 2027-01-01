@@ -156,6 +156,24 @@ pub struct DayEntry {
     pub overtime_hours: f64,
 }
 
+/// A user-defined non-working date. `year = None` repeats every year on
+/// `month`/`day`; a concrete year makes the holiday a one-off in that year.
+/// Custom holidays live outside MonthData so an annual rule applies to years
+/// that have no saved month record yet.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct CustomHoliday {
+    #[serde(default)]
+    pub id: u64,
+    #[serde(default)]
+    pub year: Option<i32>,
+    pub month: Month,
+    pub day: u8,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default = "enabled_by_default")]
+    pub enabled: bool,
+}
+
 /// Which regular working hours a month uses for hourly-rate accounting.
 ///
 /// `Actual` is the serde default so saved months created before this setting
@@ -251,6 +269,11 @@ pub struct MonthData {
     /// Regular-hours basis for the hourly rate and related hour statistics.
     #[serde(default)]
     pub hours_basis: HoursBasis,
+    /// Opt-in automatic mode: the own overtime rate is the calculated GROSS
+    /// regular hourly rate. The raw manual `overtime_gross_rate` is preserved
+    /// untouched so unchecking returns to the previous manual setup.
+    #[serde(default)]
+    pub link_own_rate_to_hourly: bool,
 }
 impl MonthData {
     /// Baseline shape used for legacy data and calculation tests: actual hours.
@@ -307,6 +330,9 @@ pub struct AppState {
     /// default for existing installations as well as fresh ones.
     #[serde(default)]
     pub language: Language,
+    /// User-defined holidays, both one-off and annually recurring.
+    #[serde(default)]
+    pub custom_holidays: Vec<CustomHoliday>,
 }
 impl Default for AppState {
     fn default() -> Self {
@@ -322,6 +348,7 @@ impl Default for AppState {
             precision: Precision::default(),
             show_money_in_hundredths: false,
             language: Language::English,
+            custom_holidays: Vec::new(),
         }
     }
 }
