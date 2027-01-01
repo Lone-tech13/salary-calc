@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 mod brand;
 mod calc;
 mod holidays;
+mod i18n;
 mod models;
 mod precision;
 mod settings;
@@ -288,16 +289,35 @@ fn finish_hourly_edit(
     mut hourly_baseline: Signal<Option<f64>>,
     mut state: Signal<AppState>,
 ) {
-    let selected_precision = state.read().precision;
-    if let Some(rate) = precision::parse_hourly_target(&hourly_draft(), selected_precision) {
-        state.write().current_mut().net_hourly_target = Some(rate);
-    } else {
-        let original = hourly_baseline();
-        restore_hourly_target(&mut state.write(), original);
-    }
+    let original = hourly_baseline();
+    commit_hourly_rate(&mut state.write(), &hourly_draft(), original);
     edit_hourly.set(false);
     hourly_draft.set(String::new());
     hourly_baseline.set(None);
+}
+
+/// Apply a green NET hourly draft. Returning without touching state is the
+/// default for opening/closing, retyping the same rounded value, invalid text
+/// or a mode where the rate is reference-only.
+fn commit_hourly_rate(state: &mut AppState, draft: &str, original_target: Option<f64>) -> bool {
+    let selected_precision = state.precision;
+    let baseline = original_target.unwrap_or_else(|| calc::compute(state).net_hourly_rate);
+    let Some(rate) = precision::parse_hourly_target(draft, selected_precision) else {
+        return false;
+    };
+    if precision::round_f64(baseline, selected_precision) == rate {
+        return false;
+    }
+    let custom_present = state.current_ref().map(|md| {
+        precision::round_f64(parse_money(&md.overtime_gross_rate), selected_precision) > 0.0
+    }).unwrap_or(false);
+    let manual_fallback_present = state.current_ref().map(|md| !md.gross_salary.trim().is_empty()).unwrap_or(false);
+    let legacy_target = original_target.is_some();
+    if custom_present || (!manual_fallback_present && !legacy_target) {
+        return false;
+    }
+    state.current_mut().net_hourly_target = Some(rate);
+    true
 }
 
 fn cancel_hourly_edit(
@@ -449,6 +469,7 @@ fn App() -> Element {
     let mut day_editor = use_signal(|| None::<DayDraft>);
 
     let s = state();
+    let lang = s.language;
     let precision = s.precision;
     let money = MoneyDisplay::new(precision, s.show_money_in_hundredths);
     let current = displayed_month(&s);
@@ -489,8 +510,11 @@ fn App() -> Element {
     let gross_chars = current.gross_salary.chars().count().max(1);
     let gross_input_style = format!("width: calc({gross_chars}ch + 3px);");
     let hourly_target = current.net_hourly_target;
-    let hourly_target_active = hourly_target.is_some();
+    let hourly_target_active = stats.income_mode == calc::IncomeMode::HourlyTarget;
     let hourly_target_failed = hourly_target_active && !stats.gross_derived;
+    let hourly_editable = hourly_target_active
+        || (stats.income_mode == calc::IncomeMode::ManualGross
+            && stats.overtime_rate_source != calc::OvertimeRateSource::ManualGrossRate);
     let hourly_editing = edit_hourly();
     let hourly_draft_text = hourly_draft();
     let hourly_display = if hourly_target_failed {
@@ -499,7 +523,8 @@ fn App() -> Element {
         stats.net_hourly_rate
     };
     let hourly_edit_start = hourly_target.unwrap_or(stats.net_hourly_rate);
-    let gross_calculated_display = if stats.gross_derived {
+    let gross_is_calculated = stats.income_mode != calc::IncomeMode::ManualGross;
+    let gross_calculated_display = if stats.gross_derived || gross_is_calculated {
         money.fmt_money(stats.gross)
     } else {
         "—".to_string()
@@ -516,23 +541,37 @@ fn App() -> Element {
     let hours_value = fmt_hours(stats.working_hours, precision);
     let actual_hours_value = fmt_hours(stats.actual_working_hours, precision);
     let average_hours_value = fmt_hours(average_norm.monthly_hours, precision);
-    let hours_aria_label = match hours_basis {
-        HoursBasis::Average => format!(
+    let hours_aria_label = match (lang, hours_basis) {
+        (models::Language::English, HoursBasis::Average) => format!(
             "Working hours: average monthly norm, {hours_value} hours. Change hours basis"
         ),
-        HoursBasis::Actual => format!(
+        (models::Language::English, HoursBasis::Actual) => format!(
             "Working hours: actual month hours, {hours_value} hours. Change hours basis"
         ),
+        (_, HoursBasis::Average) => format!(
+            "Рабочие часы: средняя месячная норма, {hours_value} ч. Изменить базу часов"
+        ),
+        (_, HoursBasis::Actual) => format!(
+            "Рабочие часы: фактические часы месяца, {hours_value} ч. Изменить базу часов"
+        ),
     };
-    let hours_month_label = format!("{} {}", s.current_month.name_en_upper(), s.current_year);
-    let average_source_label = match average_norm.source {
-        calc::AverageNormSource::Auto => format!(
+    let hours_month_label = format!("{} {}", i18n::month_name_upper(lang, s.current_month), s.current_year);
+    let average_source_label = match (lang, average_norm.source) {
+        (models::Language::English, calc::AverageNormSource::Auto) => format!(
             "AUTO · {} h planned for {} ÷ 12",
             fmt_hours(average_norm.annual_hours, precision),
             s.current_year
         ),
-        calc::AverageNormSource::Custom => {
+        (models::Language::English, calc::AverageNormSource::Custom) => {
             format!("CUSTOM · manual norm fixed for {}", s.current_year)
+        }
+        (_, calc::AverageNormSource::Auto) => format!(
+            "АВТО · {} ч по плану на {} ÷ 12",
+            fmt_hours(average_norm.annual_hours, precision),
+            s.current_year
+        ),
+        (_, calc::AverageNormSource::Custom) => {
+            format!("СВОЯ · ручная норма зафиксирована на {}", s.current_year)
         }
     };
     let norm_is_custom = average_norm.source == calc::AverageNormSource::Custom;
@@ -601,8 +640,8 @@ fn App() -> Element {
                 button {
                     r#type: "button",
                     class: if open == ActiveWindow::History { "icon-btn history-btn active" } else { "icon-btn history-btn" },
-                    aria_label: "Monthly pay history",
-                    title: "Monthly pay history",
+                    aria_label: i18n::tr(lang, "Monthly pay history"),
+                    title: i18n::tr(lang, "Monthly pay history"),
                     aria_expanded: if open == ActiveWindow::History { "true" } else { "false" },
                     onclick: move |_| toggle_simple(active, ActiveWindow::History),
                     BrandButtonArtwork { active: open == ActiveWindow::History }
@@ -615,7 +654,7 @@ fn App() -> Element {
                     }
                     div { class: "brand-sub",
                         i { class: "tick" }
-                        span { "PERSONAL LEDGER" }
+                        span { {i18n::tr(lang, "PERSONAL LEDGER")} }
                         span { class: "dim", "//" }
                         span { "MK.01" }
                     }
@@ -623,8 +662,8 @@ fn App() -> Element {
                 button {
                     r#type: "button",
                     class: if open == ActiveWindow::Precision { "icon-btn settings active" } else { "icon-btn settings" },
-                    aria_label: "Rounding precision",
-                    title: "Rounding precision",
+                    aria_label: i18n::tr(lang, "Rounding precision"),
+                    title: i18n::tr(lang, "Rounding precision"),
                     aria_expanded: if open == ActiveWindow::Precision { "true" } else { "false" },
                     onclick: move |_| toggle_precision(active),
                     span { class: "icon-frame",
@@ -648,15 +687,15 @@ fn App() -> Element {
                     div { class: "microbar",
                         span { class: "left",
                             i { class: "sq accent" }
-                            "COMPENSATION INPUT"
+                            {i18n::tr(lang, "COMPENSATION INPUT")}
                         }
                         button {
                             r#type: "button",
                             class: if open == ActiveWindow::Period { "period-trigger active" } else { "period-trigger" },
-                            aria_label: format!("Select period, currently {} {}", s.current_month.name_en_upper(), s.current_year),
+                            aria_label: format!("{}: {} {}", i18n::tr(lang, "Select period"), i18n::month_name_upper(lang, s.current_month), s.current_year),
                             aria_expanded: if open == ActiveWindow::Period { "true" } else { "false" },
                             onclick: move |_| toggle_simple(active, ActiveWindow::Period),
-                            span { "{s.current_month.name_en_upper()} {s.current_year}" }
+                            span { "{i18n::month_name_upper(lang, s.current_month)} {s.current_year}" }
                             b { "// {month_code}" }
                             span { class: "period-caret", "▾" }
                         }
@@ -665,15 +704,15 @@ fn App() -> Element {
                     div { class: "base",
                         div { class: "field-label",
                             i { class: "sq" }
-                            "BASE SALARY"
-                            span { class: "tag", "01 / FIXED" }
+                            {i18n::tr(lang, "BASE SALARY")}
+                            span { class: "tag", {i18n::tr(lang, "01 / FIXED")} }
                         }
                         div { class: "hud",
                             i { class: "cap" }
                             span { class: "inner",
                                 input { r#type: "text", inputmode: "decimal", placeholder: "0",
                                     class: "value",
-                                    aria_label: "Base salary",
+                                    aria_label: i18n::tr(lang, "Base salary"),
                                     value: "{current.base_salary}",
                                     oninput: move |e| state.write().current_mut().base_salary = sanitize(e.value()) }
                                 span { class: "unit", "BYN" }
@@ -686,18 +725,18 @@ fn App() -> Element {
                         div { class: "earn-col gross",
                             div { class: "field-label",
                                 i { class: "sq accent" }
-                                "GROSS AMOUNT"
-                                if hourly_target_active {
-                                    span { class: "tag", "AUTO" }
+                                {i18n::tr(lang, "GROSS AMOUNT")}
+                                if gross_is_calculated {
+                                    span { class: "tag", {i18n::tr(lang, "AUTO")} }
                                 }
                             }
                             div { class: "hud",
                                 i { class: "cap" }
                                 span { class: "inner",
-                                    if hourly_target_active {
+                                    if gross_is_calculated {
                                         span { class: "value calculated",
                                             style: "{gross_calculated_style}",
-                                            aria_label: "Gross amount, calculated from hourly rate",
+                                            aria_label: if stats.income_mode == calc::IncomeMode::HourlyTarget { i18n::tr(lang, "Gross amount, calculated from hourly rate") } else { i18n::tr(lang, "Gross amount, calculated from base and overtime") },
                                             "{gross_calculated_display}"
                                         }
                                         i { class: "auto-dot" }
@@ -705,9 +744,16 @@ fn App() -> Element {
                                         input { r#type: "text", inputmode: "decimal", placeholder: "0",
                                             class: "value",
                                             style: "{gross_input_style}",
-                                            aria_label: "Gross amount",
+                                            aria_label: i18n::tr(lang, "Gross amount"),
                                             value: "{current.gross_salary}",
-                                            oninput: move |e| state.write().current_mut().gross_salary = sanitize(e.value()) }
+                                            oninput: move |e| {
+                                                let mut st = state.write();
+                                                let md = st.current_mut();
+                                                md.gross_salary = sanitize(e.value());
+                                                // Editing the fallback total is an explicit manual-income
+                                                // choice; do not resurrect a target paused by a custom rate.
+                                                md.net_hourly_target = None;
+                                            } }
                                         i { class: "caret" }
                                     }
                                 }
@@ -732,14 +778,14 @@ fn App() -> Element {
                             div { class: "ot",
                                 div { class: "field-label",
                                     i { class: "sq" }
-                                    "OVERTIME HOURS"
+                                    {i18n::tr(lang, "OVERTIME HOURS")}
                                 }
                                 div { class: "hud",
                                     i { class: "cap" }
                                     span { class: "inner",
                                         input { r#type: "text", inputmode: "decimal", placeholder: "0",
                                             class: "value",
-                                            aria_label: "Overtime hours",
+                                            aria_label: i18n::tr(lang, "Overtime hours"),
                                             value: "{overtime_value}",
                                             onfocus: move |_| {
                                                 let days = state.read().current_ref()
@@ -774,13 +820,13 @@ fn App() -> Element {
                             div { class: "rate",
                                 div { class: "field-label",
                                     i { class: "sq orange-outline" }
-                                    "RATE"
+                                    {i18n::tr(lang, "RATE")}
                                 }
                                 if edit_rate() {
                                     div { class: "rate-field overtime-rate editing",
                                         span { class: "inner",
                                             input { r#type: "text", inputmode: "decimal",
-                                                aria_label: "Overtime rate",
+                                                aria_label: i18n::tr(lang, "Overtime rate"),
                                                 class: "custom",
                                                 style: "{rate_edit_style}",
                                                 value: "{rate_draft()}", autofocus: true,
@@ -798,7 +844,7 @@ fn App() -> Element {
                                     }
                                 } else {
                                     button { r#type: "button", class: "rate-btn overtime-rate",
-                                        aria_label: "Edit overtime rate",
+                                        aria_label: i18n::tr(lang, "Edit overtime rate"),
                                         onclick: move |_| {
                                             let custom = state
                                                 .read()
@@ -817,7 +863,7 @@ fn App() -> Element {
                             button {
                                 r#type: "button",
                                 class: if open == ActiveWindow::OtherPayments { "other-btn other-payments-btn active" } else { "other-btn other-payments-btn" },
-                                aria_label: "Other payments",
+                                aria_label: i18n::tr(lang, "Other payments"),
                                 onclick: move |_| {
                                     if open == ActiveWindow::OtherPayments {
                                         payment_editor.set(None);
@@ -831,7 +877,7 @@ fn App() -> Element {
                                 },
                                 span { class: "label",
                                     i { class: "sq accent" }
-                                    span { "Other payments" }
+                                    span { {i18n::tr(lang, "Other payments")} }
                                 }
                                 span { class: "chevron",
                                     svg { view_box: "0 0 12 12", fill: "none", stroke: "currentColor", stroke_width: "1.4", stroke_linecap: "square",
@@ -868,22 +914,55 @@ fn App() -> Element {
                                 }
                             }
                         }
+                        div { class: "own-overtime-rate",
+                            div { class: "field-label",
+                                i { class: "sq accent" }
+                                {i18n::tr(lang, "OWN OVERTIME RATE · GROSS / H")}
+                            }
+                            div { class: "hud",
+                                i { class: "cap" }
+                                span { class: "inner",
+                                    input { r#type: "text", inputmode: "decimal", placeholder: "0",
+                                        class: "value own-rate-input",
+                                        aria_label: i18n::tr(lang, "Gross overtime rate"),
+                                        value: "{current.overtime_gross_rate}",
+                                        oninput: move |e| {
+                                            // Pausing a target is implicit: it stays stored until the
+                                            // user edits manual GROSS or explicitly resets/clears the rate.
+                                            state.write().current_mut().overtime_gross_rate = sanitize(e.value());
+                                        }
+                                    }
+                                    span { class: "unit", "BYN/h" }
+                                }
+                            }
+                            div { class: "hint own-rate-hint",
+                                if stats.overtime_rate_source == calc::OvertimeRateSource::ManualGrossRate {
+                                    if stats.income_mode == calc::IncomeMode::BaseAccrual {
+                                        {i18n::tr(lang, "Your rate is paid on top of the base")}
+                                    } else {
+                                        {i18n::tr(lang, "Your rate is already included in the entered GROSS")}
+                                    }
+                                } else {
+                                    {i18n::tr(lang, "Not set · old overtime share is shown")}
+                                }
+                            }
+                        }
                     }
 
                     button {
                         r#type: "button",
                         class: if open.is_settings() { "hud tax-row tax-btn active" } else { "hud tax-row tax-btn" },
-                        aria_label: format!("Taxes, {}", s.tax.summary()),
+                        aria_label: format!("{}: {}", i18n::tr(lang, "Taxes"), i18n::tax_summary(lang, &s.tax)),
                         aria_expanded: if open.is_settings() { "true" } else { "false" },
                         onclick: move |_| toggle_settings(active),
                         i { class: "cap" }
                         span { class: "inner",
                             span { class: "tax-label",
                                 i { class: "sq accent" }
-                                "TAXES"
+                                {i18n::tr(lang, "TAXES")}
                             }
                             span { class: "tax-value",
-                                span { "{s.tax.summary()}" }
+                                span { {i18n::tax_summary(lang, &s.tax)} }
                                 span { class: "tax-caret", "▾" }
                             }
                         }
@@ -893,7 +972,7 @@ fn App() -> Element {
                 div { class: "stats",
                     div { class: "summary-head", aria_hidden: "true",
                         i { class: "sq accent" }
-                        span { "MONTHLY SUMMARY" }
+                        span { {i18n::tr(lang, "MONTHLY SUMMARY")} }
                         i { class: "line" }
                         i { class: "hatch" }
                         span { class: "code", "S-03" }
@@ -906,17 +985,25 @@ fn App() -> Element {
                             div {
                                 class: "stat-row hero hourly-row pay-row",
                                 role: "group",
-                                aria_label: format!(
-                                    "Hourly pay. Gross {} BYN. Net {} BYN.{}",
-                                    money.fmt_money(stats.gross_hourly_rate),
-                                    money.fmt_money(hourly_display),
-                                    if hourly_target_active { " Net is the editable target." } else { "" },
-                                ),
+                                aria_label: match lang {
+                                    models::Language::English => format!(
+                                        "Hourly pay. Gross {} BYN. Net {} BYN.{}",
+                                        money.fmt_money(stats.gross_hourly_rate),
+                                        money.fmt_money(hourly_display),
+                                        if hourly_target_active { " Net is the editable target." } else { "" },
+                                    ),
+                                    models::Language::Russian => format!(
+                                        "Оплата за час. GROSS {} BYN. NET {} BYN.{}",
+                                        money.fmt_money(stats.gross_hourly_rate),
+                                        money.fmt_money(hourly_display),
+                                        if hourly_target_active { " NET — редактируемая цель." } else { "" },
+                                    ),
+                                },
                                 span { class: "k pay-label",
                                     i { class: "bar" }
-                                    "HOURLY PAY"
+                                    {i18n::tr(lang, "HOURLY PAY")}
                                     if hourly_target_active {
-                                        span { class: "mode-tag", "TARGET" }
+                                        span { class: "mode-tag", {i18n::tr(lang, "TARGET")} }
                                     }
                                 }
                                 span { class: "v pay-pair hourly-pay-pair",
@@ -932,15 +1019,12 @@ fn App() -> Element {
                                                 span { class: "pay-kind", "NET" }
                                                 input { r#type: "text", inputmode: "decimal",
                                                     class: "hourly-rate-input",
-                                                    aria_label: "Net hourly rate per hour",
+                                                    aria_label: i18n::tr(lang, "Net hourly rate per hour"),
                                                     value: "{hourly_draft_text}",
                                                     autofocus: true,
                                                     oninput: move |e| {
                                                         let text = sanitize(e.value());
-                                                        hourly_draft.set(text.clone());
-                                                        if let Some(rate) = precision::parse_hourly_target(&text, precision) {
-                                                            state.write().current_mut().net_hourly_target = Some(rate);
-                                                        }
+                                                        hourly_draft.set(text);
                                                     },
                                                     onkeydown: move |event| match event.key() {
                                                         Key::Enter => finish_hourly_edit(edit_hourly, hourly_draft, hourly_baseline, state),
@@ -951,11 +1035,13 @@ fn App() -> Element {
                                                 }
                                                 span { class: "unit", "BYN" }
                                             }
-                                        } else {
+                                        } else if hourly_editable {
                                             button { r#type: "button", class: "pay-part pay-net hourly-rate-btn",
                                                 aria_label: format!(
-                                                    "Edit net hourly rate, current {} BYN; gross hourly is {} BYN",
+                                                    "{}: {} BYN; {}: {} BYN",
+                                                    i18n::tr(lang, "Net hourly rate per hour"),
                                                     money.fmt_money(hourly_display),
+                                                    i18n::tr(lang, "Gross overtime rate"),
                                                     money.fmt_money(stats.gross_hourly_rate),
                                                 ),
                                                 aria_expanded: if hourly_target_active { "true" } else { "false" },
@@ -968,6 +1054,12 @@ fn App() -> Element {
                                                 span { class: "pay-number", "{money.fmt_money(hourly_display)}" }
                                                 span { class: "unit", "BYN" }
                                             }
+                                        } else {
+                                            span { class: "pay-part pay-net hourly-rate-ref",
+                                                span { class: "pay-kind", "NET" }
+                                                span { class: "pay-number", "{money.fmt_money(hourly_display)}" }
+                                                span { class: "unit", "BYN" }
+                                            }
                                         }
                                     }
                                 }
@@ -975,21 +1067,21 @@ fn App() -> Element {
                             if hourly_target_active {
                                 div { class: "rate-mode-bar",
                                     span { class: "rate-mode-note",
-                                        if hourly_target_failed { "TARGET SAVED · GROSS UNAVAILABLE" } else { "GROSS LOCKED TO TARGET" }
+                                        if hourly_target_failed { {i18n::tr(lang, "TARGET SAVED · GROSS UNAVAILABLE")} } else { {i18n::tr(lang, "GROSS LOCKED TO TARGET")} }
                                     }
                                     button { r#type: "button", class: "manual-gross-btn",
-                                        aria_label: "Reset hourly target and return to manual gross",
+                                        aria_label: i18n::tr(lang, "Reset hourly target and return to manual gross"),
                                         onclick: move |_| reset_to_manual_gross(edit_hourly, hourly_draft, hourly_baseline, state),
-                                        "MANUAL GROSS"
+                                        {i18n::tr(lang, "MANUAL GROSS")}
                                     }
                                 }
                                 if hourly_target_failed {
                                     div { class: "rate-mode-warning", role: "alert",
-                                        "RATE NOT APPLIED — NEEDS PAID HOURS AND WITHHOLDINGS BELOW 100%"
+                                        {i18n::tr(lang, "RATE NOT APPLIED — NEEDS PAID HOURS AND WITHHOLDINGS BELOW 100%")}
                                     }
                                 }
                             }
-                            StatRow { k: "Working days", v: format!("{}", stats.working_days) }
+                            StatRow { k: i18n::tr(lang, "Working days").to_string(), v: format!("{}", stats.working_days) }
                             button {
                                 r#type: "button",
                                 class: if open == ActiveWindow::HoursMode { "stat-row hours-mode-btn active" } else { "stat-row hours-mode-btn" },
@@ -1001,9 +1093,9 @@ fn App() -> Element {
                                     toggle_simple(active, ActiveWindow::HoursMode);
                                 },
                                 span { class: "k",
-                                    "Working hours"
+                                    {i18n::tr(lang, "Working hours")}
                                     if hours_basis == HoursBasis::Average {
-                                        span { class: "hours-basis-tag", "AVG" }
+                                        span { class: "hours-basis-tag", {i18n::tr(lang, "AVG")} }
                                     }
                                 }
                                 span { class: "v",
@@ -1012,7 +1104,7 @@ fn App() -> Element {
                                 }
                             }
                             div { class: "stat-row",
-                                span { class: "k", "OVERTIME" }
+                                span { class: "k", {i18n::tr(lang, "OVERTIME")} }
                                 span { class: "v",
                                     "{fmt_hours(stats.overtime_hours, precision)} h "
                                     span { class: "mult", "× {rate}" }
@@ -1021,12 +1113,15 @@ fn App() -> Element {
                             div {
                                 class: "stat-row overtime-pay-row pay-row",
                                 role: "group",
-                                aria_label: format!(
-                                    "Overtime pay. Gross {} BYN. Net {} BYN.",
-                                    money.fmt_money(stats.overtime_pay),
-                                    money.fmt_money(stats.net_overtime_pay),
-                                ),
-                                span { class: "k pay-label", "OVERTIME PAY" }
+                                aria_label: match lang {
+                                    models::Language::English => format!(
+                                        "Overtime pay. Gross {} BYN. Net {} BYN.",
+                                        money.fmt_money(stats.overtime_pay), money.fmt_money(stats.net_overtime_pay)),
+                                    models::Language::Russian => format!(
+                                        "Оплата переработки. GROSS {} BYN. NET {} BYN.",
+                                        money.fmt_money(stats.overtime_pay), money.fmt_money(stats.net_overtime_pay)),
+                                },
+                                span { class: "k pay-label", {i18n::tr(lang, "OVERTIME PAY")} }
                                 span { class: "v pay-pair overtime-pay-pair",
                                     span { class: "pay-part pay-gross",
                                         span { class: "pay-kind", "GROSS" }
@@ -1043,34 +1138,34 @@ fn App() -> Element {
                                     }
                                 }
                             }
-                            StatRow { k: "Total hours", v: format!("{} h", fmt_hours(stats.total_hours, precision)) }
+                            StatRow { k: match lang { models::Language::English => "Total hours", _ => "Всего часов" }.to_string(), v: format!("{} h", fmt_hours(stats.total_hours, precision)) }
                             if s.tax.ndfl_enabled || s.tax.fszn_enabled || s.tax.union_enabled || stats.payments_tax > 0.0 {
                                 div { class: "stats-sep" }
                             }
                             if s.tax.ndfl_enabled {
-                                StatRow { k: "NDFL",
+                                StatRow { k: match lang { models::Language::English => "NDFL", _ => "НДФЛ" }.to_string(),
                                     percent: Some(calc::fmt_percent(s.tax.ndfl_rate)),
                                     v: money.fmt_money(-stats.ndfl), accent: true }
                             }
                             if s.tax.fszn_enabled {
-                                StatRow { k: "FSZN",
+                                StatRow { k: match lang { models::Language::English => "FSZN", _ => "ФСЗН" }.to_string(),
                                     percent: Some(calc::fmt_percent(s.tax.fszn_rate)),
                                     v: money.fmt_money(-stats.fszen), accent: true }
                             }
                             if s.tax.union_enabled {
-                                StatRow { k: "Trade union",
+                                StatRow { k: i18n::tr(lang, "Trade union").to_string(),
                                     percent: Some(calc::fmt_percent(s.tax.union_rate)),
                                     v: money.fmt_money(-stats.union), accent: true }
                             }
                             if stats.payments_tax > 0.0 {
                                 // Payment amounts already live inside the entered Gross;
                                 // only their additional withholding is a separate NET deduction.
-                                StatRow { k: "Other payments tax",
+                                StatRow { k: i18n::tr(lang, "Other payments tax").to_string(),
                                     percent: payments_tax_percent,
                                     v: money.fmt_money(-stats.payments_tax), accent: true }
                             }
                             if stats.deduction > 0.0 && s.tax.ndfl_enabled {
-                                StatRow { k: "Deduction", v: money_with_display_plus(&money.fmt_money(stats.deduction)), dim: true }
+                                StatRow { k: i18n::tr(lang, "Deduction").to_string(), v: money_with_display_plus(&money.fmt_money(stats.deduction)), dim: true }
                             }
                         }
                     }
@@ -1079,18 +1174,19 @@ fn App() -> Element {
 
             div { class: "context-note",
                 i { class: "micro-sq" }
-                span { class: "text", "GROSS INCLUDES BASE SALARY + OTHER PAYMENTS" }
+                span { class: "text", if lang == models::Language::Russian { "ЕСЛИ GROSS ПУСТ, ДОХОД = БАЗА + ПЕРЕРАБОТКА + ВЫПЛАТЫ" } else { "GROSS INCLUDES BASE SALARY + OTHER PAYMENTS" } }
                 i { class: "end" }
             }
         }
 
         if open == ActiveWindow::Period {
             Modal {
-                title: "Period",
+                lang: lang,
+                title: i18n::tr(lang, "Period").to_string(),
                 on_close: move |_| active.set(ActiveWindow::None),
                 on_apply: move |_| {},
 
-                h4 { "Month" }
+                h4 { {i18n::tr(lang, "Month")} }
                 div { class: "month-grid",
                     for (i, m) in Month::ALL.iter().enumerate() {
                         button {
@@ -1100,19 +1196,19 @@ fn App() -> Element {
                                 state.write().switch_to(s.current_year, Month::ALL[i]);
                                 reset_month_ui(overtime_draft, overtime_baseline, day_editor, edit_rate, edit_hourly, hourly_draft, hourly_baseline);
                             },
-                            "{m.name_en()}"
+                            {i18n::month_name(lang, *m)}
                         }
                     }
                 }
-                h4 { "Year" }
+                h4 { {i18n::tr(lang, "Year")} }
                 div { class: "year-row",
-                    button { r#type: "button", aria_label: "Previous year",
+                    button { r#type: "button", aria_label: if lang == models::Language::Russian { "Предыдущий год" } else { "Previous year" },
                         onclick: move |_| {
                             state.write().current_year -= 1;
                             reset_month_ui(overtime_draft, overtime_baseline, day_editor, edit_rate, edit_hourly, hourly_draft, hourly_baseline);
                         }, "◀" }
                     span { class: "year-val", "{s.current_year}" }
-                    button { r#type: "button", aria_label: "Next year",
+                    button { r#type: "button", aria_label: if lang == models::Language::Russian { "Следующий год" } else { "Next year" },
                         onclick: move |_| {
                             state.write().current_year += 1;
                             reset_month_ui(overtime_draft, overtime_baseline, day_editor, edit_rate, edit_hourly, hourly_draft, hourly_baseline);
@@ -1125,10 +1221,10 @@ fn App() -> Element {
                         day_editor.set(None);
                         active.set(ActiveWindow::Timesheet);
                     },
-                    span { "Monthly timesheet" }
+                    span { {i18n::tr(lang, "Monthly timesheet")} }
                 }
-                h4 { "Holidays this month" }
-                div { class: "hint", "◈ — floating holidays are calculated automatically" }
+                h4 { {i18n::tr(lang, "Holidays this month")} }
+                div { class: "hint", {i18n::tr(lang, "◈ — floating holidays are calculated automatically")} }
                 for h in holidays::for_month(s.current_year, s.current_month) {
                     {
                         let enabled = current.holiday_overrides.get(h.id).copied().unwrap_or(true);
@@ -1146,7 +1242,7 @@ fn App() -> Element {
                                         overtime_baseline.set(None);
                                         day_editor.set(None);
                                     } }
-                                span { "{h.day:02} — {h.name}" if floating { " ◈" } }
+                                span { "{h.day:02} — " {i18n::tr(lang, h.name)} if floating { " ◈" } }
                             }
                         }
                     }
@@ -1159,7 +1255,7 @@ fn App() -> Element {
                             overtime_baseline.set(None);
                             day_editor.set(None);
                         },
-                        span { "RESET TO DEFAULTS" } span { "↺" }
+                        span { {i18n::tr(lang, "Reset to defaults").to_uppercase()} } span { "↺" }
                     }
                 }
             }
@@ -1167,7 +1263,8 @@ fn App() -> Element {
 
         if open == ActiveWindow::HoursMode {
             Modal {
-                title: "Working hours",
+                lang: lang,
+                title: i18n::tr(lang, "Working hours").to_string(),
                 on_close: move |_| {
                     clear_norm_editor(edit_norm, norm_draft, norm_error);
                     active.set(ActiveWindow::None);
@@ -1175,11 +1272,11 @@ fn App() -> Element {
                 on_apply: move |_| {},
 
                 div { class: "hours-month",
-                    span { class: "hours-month-label", "REGULAR HOURS BASIS" }
+                    span { class: "hours-month-label", {i18n::tr(lang, "REGULAR HOURS BASIS")} }
                     span { class: "hours-month-value", "{hours_month_label}" }
                 }
                 p { class: "hint hours-intro",
-                    "Choose which regular hours count toward the hourly rate and hour totals. Overtime always stays actual."
+                    {i18n::tr(lang, "Choose which regular hours count toward the hourly rate and hour totals. Overtime always stays actual.")}
                 }
 
                 div { class: "hours-options",
@@ -1187,46 +1284,46 @@ fn App() -> Element {
                         r#type: "button",
                         class: if hours_basis == HoursBasis::Average { "hours-option active" } else { "hours-option" },
                         aria_pressed: if hours_basis == HoursBasis::Average { "true" } else { "false" },
-                        aria_label: format!("Average monthly hours, {average_hours_value} hours per month, {average_source_label}"),
+                        aria_label: if lang == models::Language::Russian { format!("Средние часы в месяц: {average_hours_value} ч, {average_source_label}") } else { format!("Average monthly hours, {average_hours_value} hours per month, {average_source_label}") },
                         onclick: move |_| {
                             select_hours_basis(&mut state.write(), HoursBasis::Average);
                             clear_norm_editor(edit_norm, norm_draft, norm_error);
                             active.set(ActiveWindow::None);
                         },
                         span { class: "hours-option-head",
-                            span { class: "hours-option-title", {HoursBasis::Average.label()} }
+                            span { class: "hours-option-title", {i18n::hours_basis_label(lang, HoursBasis::Average)} }
                             span { class: if hours_basis == HoursBasis::Average { "hours-option-mark on" } else { "hours-option-mark" },
                                 aria_hidden: "true",
                                 if hours_basis == HoursBasis::Average { "✓" }
                             }
                         }
                         span { class: "hours-option-value",
-                            "{average_hours_value}" span { class: "unit", "h / month" }
+                            "{average_hours_value}" span { class: "unit", if lang == models::Language::Russian { "ч / мес" } else { "h / month" } }
                         }
                         span { class: "hours-option-note",
-                            "Regular hours only. Timesheet edits and overtime are excluded."
+                            {i18n::tr(lang, "Regular hours only. Timesheet edits and overtime are excluded.")}
                         }
                         span { class: "hours-option-source {average_source_class}", "{average_source_label}" }
                     }
                     if average_norm.monthly_hours <= 0.0 {
                         div { class: "hours-norm-warning", role: "note",
-                            "No scheduled regular hours. Set a norm or use actual month hours."
+                            {i18n::tr(lang, "No scheduled regular hours. Set a norm or use actual month hours.")}
                         }
                     }
 
                     if edit_norm() {
-                        div { class: "norm-editor", role: "group", aria_label: "Manual monthly norm for {s.current_year}",
+                        div { class: "norm-editor", role: "group", aria_label: if lang == models::Language::Russian { format!("Ручная месячная норма на {}", s.current_year) } else { format!("Manual monthly norm for {}", s.current_year) },
                             div { class: "hint norm-editor-hint",
-                                "Manual average norm for {s.current_year}. Use hours from 0.01 to 744; saved to {precision.decimals()} decimal places."
+                                {if lang == models::Language::Russian { format!("Ручная средняя норма на {}. Введите от 0,01 до 744 часов; сохраняется с точностью {} знака.", s.current_year, precision.decimals()) } else { format!("Manual average norm for {}. Use hours from 0.01 to 744; saved to {} decimal places.", s.current_year, precision.decimals()) }}
                             }
                             div { class: "field small norm-field",
-                                span { class: "field-prefix", "Hours / month" }
+                                span { class: "field-prefix", {i18n::tr(lang, "Hours / month")} }
                                 input {
                                     r#type: "text",
                                     inputmode: "decimal",
                                     placeholder: "168",
                                     maxlength: "12",
-                                    aria_label: "Average monthly norm for {s.current_year}, hours",
+                                    aria_label: if lang == models::Language::Russian { format!("Средняя месячная норма на {}, часов", s.current_year) } else { format!("Average monthly norm for {}, hours", s.current_year) },
                                     value: "{norm_draft()}",
                                     autofocus: true,
                                     oninput: move |e| {
@@ -1242,20 +1339,20 @@ fn App() -> Element {
                                 span { class: "unit", "h" }
                             }
                             if let Some(message) = norm_error() {
-                                div { class: "norm-error", role: "alert", "{message}" }
+                                div { class: "norm-error", role: "alert", if lang == models::Language::Russian { {i18n::tr(lang, "Enter a monthly norm from 0.01 to 744 hours.")} } else { "{message}" } }
                             }
                             div { class: "norm-actions",
                                 button {
                                     r#type: "button",
                                     class: "btn btn-primary norm-save",
                                     onclick: move |_| finish_monthly_norm_edit(edit_norm, norm_draft, norm_error, state),
-                                    "Save"
+                                    {i18n::tr(lang, "Save")}
                                 }
                                 button {
                                     r#type: "button",
                                     class: "btn btn-secondary norm-cancel",
                                     onclick: move |_| clear_norm_editor(edit_norm, norm_draft, norm_error),
-                                    "Cancel"
+                                    {i18n::tr(lang, "Cancel")}
                                 }
                             }
                         }
@@ -1264,7 +1361,7 @@ fn App() -> Element {
                             button {
                                 r#type: "button",
                                 class: "norm-tool-btn",
-                                aria_label: "Edit manual average norm for {s.current_year}",
+                                aria_label: if lang == models::Language::Russian { format!("Изменить ручную среднюю норму на {}", s.current_year) } else { format!("Edit manual average norm for {}", s.current_year) },
                                 onclick: move |_| {
                                     let initial = if average_norm.monthly_hours > 0.0 {
                                         fmt_hours(average_norm.monthly_hours, precision)
@@ -1275,18 +1372,18 @@ fn App() -> Element {
                                     norm_error.set(None);
                                     edit_norm.set(true);
                                 },
-                                "Edit norm"
+                                {i18n::tr(lang, "Edit norm")}
                             }
                             if norm_is_custom {
                                 button {
                                     r#type: "button",
                                     class: "norm-tool-btn reset",
-                                    aria_label: "{reset_norm_aria_label(s.current_year, hours_basis)}",
+                                    aria_label: "{i18n::reset_norm_aria(lang, s.current_year, hours_basis)}",
                                     onclick: move |_| {
                                         reset_monthly_norm_for_current_year(&mut state.write());
                                         clear_norm_editor(edit_norm, norm_draft, norm_error);
                                     },
-                                    "Reset to auto"
+                                    {i18n::tr(lang, "Reset to auto")}
                                 }
                             }
                         }
@@ -1296,29 +1393,29 @@ fn App() -> Element {
                         r#type: "button",
                         class: if hours_basis == HoursBasis::Actual { "hours-option active" } else { "hours-option" },
                         aria_pressed: if hours_basis == HoursBasis::Actual { "true" } else { "false" },
-                        aria_label: format!("Actual month hours, {actual_hours_value} hours from the {} timesheet", s.current_month.name_en()),
+                        aria_label: if lang == models::Language::Russian { format!("Фактические часы месяца: {actual_hours_value} ч по табелю за {}", i18n::month_name(lang, s.current_month)) } else { format!("Actual month hours, {actual_hours_value} hours from the {} timesheet", s.current_month.name_en()) },
                         onclick: move |_| {
                             select_hours_basis(&mut state.write(), HoursBasis::Actual);
                             clear_norm_editor(edit_norm, norm_draft, norm_error);
                             active.set(ActiveWindow::None);
                         },
                         span { class: "hours-option-head",
-                            span { class: "hours-option-title", {HoursBasis::Actual.label()} }
+                            span { class: "hours-option-title", {i18n::hours_basis_label(lang, HoursBasis::Actual)} }
                             span { class: if hours_basis == HoursBasis::Actual { "hours-option-mark on" } else { "hours-option-mark" },
                                 aria_hidden: "true",
                                 if hours_basis == HoursBasis::Actual { "✓" }
                             }
                         }
                         span { class: "hours-option-value",
-                            "{actual_hours_value}" span { class: "unit", "h / month" }
+                            "{actual_hours_value}" span { class: "unit", if lang == models::Language::Russian { "ч / мес" } else { "h / month" } }
                         }
                         span { class: "hours-option-note",
-                            "Regular hours from the {s.current_month.name_en()} timesheet, including its daily edits. Overtime is excluded."
+                            {if lang == models::Language::Russian { format!("Обычные часы из табеля за {} с учётом правок дней. Переработка не входит.", i18n::month_name(lang, s.current_month)) } else { format!("Regular hours from the {} timesheet, including its daily edits. Overtime is excluded.", s.current_month.name_en()) }}
                         }
                     }
                 }
                 div { class: "hint hours-footnote",
-                    "Total hours = selected regular hours + actual overtime. The overtime multiplier is still applied inside the hourly-rate formula."
+                    {i18n::tr(lang, "Total hours = selected regular hours + actual overtime. The overtime multiplier is still applied inside the hourly-rate formula.")}
                 }
             }
         }
@@ -1329,10 +1426,11 @@ fn App() -> Element {
                 let first = calc::first_weekday_idx(s.current_year, s.current_month);
                 let total_work: f64 = days.iter().map(|d| d.work_hours).sum();
                 let total_ot: f64 = days.iter().map(|d| d.overtime_hours).sum();
-                let month_label = format!("{} {}", s.current_month.name_en_upper(), s.current_year);
-                let title = format!("Monthly timesheet — {month_label}");
+                let month_label = format!("{} {}", i18n::month_name_upper(lang, s.current_month), s.current_year);
+                let title = if lang == models::Language::Russian { format!("Табель за месяц — {month_label}") } else { format!("Monthly timesheet — {month_label}") };
                 rsx! {
                     Modal {
+                        lang: lang,
                         title: "{title}",
                         on_close: move |_| {
                             day_editor.set(None);
@@ -1341,7 +1439,7 @@ fn App() -> Element {
                         on_apply: move |_| {},
 
                         div { class: "ts-weekdays",
-                            for name in DAY_NAMES { span { "{name}" } }
+                            for name in i18n::weekday_names(lang) { span { "{name}" } }
                         }
                         div { class: "ts-grid",
                             for _ in 0..first { div { class: "ts-blank" } }
@@ -1355,7 +1453,7 @@ fn App() -> Element {
                                         button {
                                             r#type: "button",
                                             class: "{cls}",
-                                            aria_label: format!("Day {}", dd.day),
+                                            aria_label: if lang == models::Language::Russian { format!("День {}", dd.day) } else { format!("Day {}", dd.day) },
                                             onclick: move |_| {
                                                 day_editor.set(Some(DayDraft {
                                                     day: dd.day,
@@ -1374,8 +1472,8 @@ fn App() -> Element {
                             }
                         }
                         div { class: "ts-summary",
-                            div { span { "Working hours" } span { "{fmt_hours(total_work, precision)} h" } }
-                            div { span { "Overtime" } span { "{fmt_hours(total_ot, precision)} h" } }
+                            div { span { {i18n::tr(lang, "Working hours")} } span { "{fmt_hours(total_work, precision)} h" } }
+                            div { span { {i18n::tr(lang, "Overtime")} } span { "{fmt_hours(total_ot, precision)} h" } }
                         }
                     }
                 }
@@ -1385,17 +1483,18 @@ fn App() -> Element {
         if open == ActiveWindow::Timesheet {
             if let Some(de) = day_editor() {
                 {
-                    let title = format!("{} {}", s.current_month.name_en(), de.day);
+                    let title = if lang == models::Language::Russian { format!("{} {}", de.day, i18n::month_genitive(lang, s.current_month)) } else { format!("{} {}", s.current_month.name_en(), de.day) };
                     rsx! {
                         Modal {
+                            lang: lang,
                             title: "{title}",
                             on_close: move |_| day_editor.set(None),
                             on_apply: move |_| {
                                 let Some(dd) = day_editor() else { return; };
                                 let work = parse_money(&dd.work).clamp(0.0, 24.0);
-                                let overtime = parse_money(&dd.overtime).clamp(0.0, 12.0);
                                 {
                                     let mut st = state.write();
+                                    let overtime = parse_money(&dd.overtime).clamp(0.0, calc::overtime_day_limit(st.current_year, st.current_month, dd.day));
                                     let md = st.current_mut();
                                     let entry = md.days.entry(dd.day).or_insert_with(DayEntry::default);
                                     entry.work_hours = Some(work);
@@ -1406,13 +1505,13 @@ fn App() -> Element {
                                 day_editor.set(None);
                             },
                             show_apply: true,
-                            apply_label: Some("Apply".to_string()),
+                            apply_label: Some(i18n::tr(lang, "Apply").to_string()),
                             nested: true,
 
-                            div { class: "hint", "Working hours" }
+                            div { class: "hint", {i18n::tr(lang, "Working hours")} }
                             div { class: "field small",
                                 input { r#type: "text", inputmode: "decimal", placeholder: "0",
-                                    aria_label: "Working hours",
+                                    aria_label: i18n::tr(lang, "Working hours"),
                                     value: "{de.work}",
                                     oninput: move |e| {
                                         let v = sanitize(e.value());
@@ -1420,10 +1519,10 @@ fn App() -> Element {
                                     } }
                                 span { class: "unit", "h" }
                             }
-                            div { class: "hint", "Overtime hours" }
+                            div { class: "hint", {i18n::tr(lang, "Overtime hours")} }
                             div { class: "field small",
                                 input { r#type: "text", inputmode: "decimal", placeholder: "0",
-                                    aria_label: "Overtime hours",
+                                    aria_label: i18n::tr(lang, "Overtime hours"),
                                     value: "{de.overtime}",
                                     oninput: move |e| {
                                         let v = sanitize(e.value());
@@ -1431,6 +1530,7 @@ fn App() -> Element {
                                     } }
                                 span { class: "unit", "h" }
                             }
+                            div { class: "hint", {i18n::tr(lang, "Daily limit: weekdays 4 h, weekends 12 h.")} }
                         }
                     }
                 }
@@ -1439,7 +1539,8 @@ fn App() -> Element {
 
         if open == ActiveWindow::History {
             Modal {
-                title: "Monthly pay history",
+                lang: lang,
+                title: i18n::tr(lang, "Monthly pay history").to_string(),
                 on_close: move |_| active.set(ActiveWindow::None),
                 on_apply: move |_| {},
 
@@ -1449,7 +1550,7 @@ fn App() -> Element {
                         .map(|(k, data)| (k.clone(), data.clone()))
                         .collect();
                     if entries.is_empty() {
-                        rsx! { div { class: "hint", "No records yet. Enter an amount for a month to see it here." } }
+                        rsx! { div { class: "hint", {i18n::tr(lang, "No records yet. Enter an amount for a month to see it here.")} } }
                     } else {
                         rsx! {
                             for (key, data) in entries.into_iter().rev() {
@@ -1463,7 +1564,7 @@ fn App() -> Element {
                                     let net_display = money.fmt_money(stats.net);
                                     let net_class = if money_is_negative(&net_display) { "hist-v accent negative" } else { "hist-v accent" };
                                     let hours_meta = match data.hours_basis {
-                                        HoursBasis::Average => format!("avg {} h", fmt_hours(stats.working_hours, precision)),
+                                        HoursBasis::Average => if lang == models::Language::Russian { format!("средн. {} ч", fmt_hours(stats.working_hours, precision)) } else { format!("avg {} h", fmt_hours(stats.working_hours, precision)) },
                                         HoursBasis::Actual => format!("{} h", fmt_hours(stats.working_hours, precision)),
                                     };
                                     rsx! {
@@ -1476,8 +1577,8 @@ fn App() -> Element {
                                                 active.set(ActiveWindow::None);
                                             },
                                             div { class: "hist-head",
-                                                span { class: "hist-month", "{month.name_en_upper()} {year}" }
-                                                if is_current { span { class: "hist-badge", "CURRENT" } }
+                                                span { class: "hist-month", "{i18n::month_name_upper(lang, month)} {year}" }
+                                                if is_current { span { class: "hist-badge", {i18n::tr(lang, "CURRENT")} } }
                                             }
                                             div { class: "hist-body",
                                                 div { class: "hist-kv",
@@ -1490,9 +1591,9 @@ fn App() -> Element {
                                                 }
                                             }
                                             div { class: "hist-meta",
-                                                "{stats.working_days} days · {hours_meta}"
+                                                if lang == models::Language::Russian { "{stats.working_days} дн. · {hours_meta}" } else { "{stats.working_days} days · {hours_meta}" }
                                                 if stats.overtime_hours > 0.0 {
-                                                    " · overtime {fmt_hours(stats.overtime_hours, precision)} h × {stats.overtime_rate}×"
+                                                    " · " {i18n::tr(lang, "Overtime").to_lowercase()} " {fmt_hours(stats.overtime_hours, precision)} h × {stats.overtime_rate}×"
                                                 }
                                             }
                                         }
@@ -1507,7 +1608,8 @@ fn App() -> Element {
 
         if open == ActiveWindow::OtherPayments {
             Modal {
-                title: "Other payments",
+                lang: lang,
+                title: i18n::tr(lang, "Other payments").to_string(),
                 on_close: move |_| {
                     payment_editor.set(None);
                     payment_delete.set(None);
@@ -1519,8 +1621,8 @@ fn App() -> Element {
                     button {
                         r#type: "button",
                         class: "payment-add-btn",
-                        aria_label: "Add payment",
-                        title: "Add payment",
+                        aria_label: i18n::tr(lang, "Add payment"),
+                        title: i18n::tr(lang, "Add payment"),
                         onclick: move |_| {
                             let tax = state.read().tax.clone();
                             payment_editor.set(Some(PaymentDraft::new(&tax)));
@@ -1541,7 +1643,7 @@ fn App() -> Element {
                 }
                 div { class: "payments-sep" }
                 if payments.is_empty() {
-                    div { class: "hint payments-empty", "No payments yet. Tap + to add one." }
+                    div { class: "hint payments-empty", {i18n::tr(lang, "No payments yet. Tap + to add one.")} }
                 } else {
                     div { class: "payment-list",
                         for p in payments.iter() {
@@ -1555,14 +1657,14 @@ fn App() -> Element {
                                 let amount_class = if money_is_negative(&amount_display) { "payment-amount amount-neg" } else { "payment-amount amount-pos" };
                                 let row_class = if p.enabled { "payment-row" } else { "payment-row disabled" };
                                 let check_class = if p.enabled { "payment-check on" } else { "payment-check off" };
-                                let check_label = if p.enabled { "Disable payment" } else { "Enable payment" };
+                                let check_label = if p.enabled { if lang == models::Language::Russian { "Отключить выплату" } else { "Disable payment" } } else if lang == models::Language::Russian { "Включить выплату" } else { "Enable payment" };
                                 rsx! {
                                     div { class: "{row_class}", key: "{p_row.id}",
                                         button {
                                             r#type: "button",
                                             class: "payment-icon payment-edit",
-                                            aria_label: "Edit payment",
-                                            title: "Edit payment",
+                                            aria_label: i18n::tr(lang, "Edit payment"),
+                                            title: i18n::tr(lang, "Edit payment"),
                                             onclick: move |_| {
                                                 payment_editor.set(Some(PaymentDraft::from_payment(&p_edit)));
                                             },
@@ -1614,8 +1716,8 @@ fn App() -> Element {
                                         button {
                                             r#type: "button",
                                             class: "payment-icon payment-trash",
-                                            aria_label: "Delete payment",
-                                            title: "Delete payment",
+                                            aria_label: i18n::tr(lang, "Delete payment"),
+                                            title: i18n::tr(lang, "Delete payment"),
                                             onclick: move |_| {
                                                 payment_delete.set(Some(p_del.clone()));
                                             },
@@ -1647,7 +1749,8 @@ fn App() -> Element {
         if open == ActiveWindow::OtherPayments {
             if let Some(pd) = payment_editor() {
                 Modal {
-                    title: if pd.id.is_some() { "Edit payment".to_string() } else { "New payment".to_string() },
+                    lang: lang,
+                    title: if pd.id.is_some() { i18n::tr(lang, "Edit payment").to_string() } else { i18n::tr(lang, "New payment").to_string() },
                     on_close: move |_| payment_editor.set(None),
                     on_apply: move |_| {
                         let Some(pd) = payment_editor() else { return; };
@@ -1687,20 +1790,20 @@ fn App() -> Element {
                         payment_editor.set(None);
                     },
                     show_apply: true,
-                    apply_label: Some("Save".to_string()),
+                    apply_label: Some(i18n::tr(lang, "Save").to_string()),
                     nested: true,
 
                     div { class: "field small",
-                        span { class: "field-prefix", "Name" }
-                        input { r#type: "text", placeholder: "Optional", aria_label: "Name",
+                        span { class: "field-prefix", {i18n::tr(lang, "Name")} }
+                        input { r#type: "text", placeholder: i18n::tr(lang, "Optional"), aria_label: i18n::tr(lang, "Name"),
                             value: "{pd.name}",
                             oninput: move |e| {
                                 if let Some(d) = payment_editor.write().as_mut() { d.name = e.value(); }
                             } }
                     }
                     div { class: "field small",
-                        span { class: "field-prefix", "Amount" }
-                        input { r#type: "text", inputmode: "decimal", placeholder: "0", aria_label: "Amount",
+                        span { class: "field-prefix", {i18n::tr(lang, "Amount")} }
+                        input { r#type: "text", inputmode: "decimal", placeholder: "0", aria_label: i18n::tr(lang, "Amount"),
                             value: "{pd.amount}",
                             oninput: move |e| {
                                 let v = sanitize_signed(e.value());
@@ -1708,7 +1811,7 @@ fn App() -> Element {
                             } }
                         span { class: "unit", "BYN" }
                     }
-                    h4 { "Frequency" }
+                    h4 { {i18n::tr(lang, "Frequency")} }
                     div { class: "freq-list",
                         for f in PaymentFrequency::ALL {
                             button {
@@ -1718,7 +1821,7 @@ fn App() -> Element {
                                 onclick: move |_| {
                                     if let Some(d) = payment_editor.write().as_mut() { d.frequency = f; }
                                 },
-                                "{f.label()}"
+                                {i18n::frequency_label(lang, f)}
                             }
                         }
                     }
@@ -1726,13 +1829,13 @@ fn App() -> Element {
                         {
                             let cfirst = calc::first_weekday_idx(s.current_year, s.current_month);
                             let cdays = s.current_month.days_in_month(s.current_year);
-                            let month_name = s.current_month.name_en();
+                            let month_name = i18n::month_name(lang, s.current_month);
                             let year_now = s.current_year;
                             rsx! {
                                 div { class: "custom-cal",
-                                    div { class: "hint", "Select the days of {month_name} {year_now}" }
+                                    div { class: "hint", {if lang == models::Language::Russian { format!("Выберите дни: {month_name} {year_now}") } else { format!("Select the days of {month_name} {year_now}") }} }
                                     div { class: "ts-weekdays",
-                                        for name in DAY_NAMES { span { "{name}" } }
+                                        for name in i18n::weekday_names(lang) { span { "{name}" } }
                                     }
                                     div { class: "ts-grid",
                                         for _ in 0..cfirst { div { class: "ts-blank" } }
@@ -1743,7 +1846,7 @@ fn App() -> Element {
                                                     button {
                                                         r#type: "button",
                                                         class: if selected { "cal-pick active" } else { "cal-pick" },
-                                                        aria_label: format!("Day {day}"),
+                                                        aria_label: if lang == models::Language::Russian { format!("День {day}") } else { format!("Day {day}") },
                                                         aria_pressed: if selected { "true" } else { "false" },
                                                         onclick: move |_| {
                                                             if let Some(d) = payment_editor.write().as_mut() {
@@ -1765,7 +1868,7 @@ fn App() -> Element {
                             onchange: move |e| {
                                 if let Some(d) = payment_editor.write().as_mut() { d.taxed = e.checked(); }
                             } }
-                        span { "Taxed" }
+                        span { {i18n::tr(lang, "Taxed")} }
                     }
                     if pd.taxed {
                         div { class: "tax-pick-list",
@@ -1774,21 +1877,21 @@ fn App() -> Element {
                                     onchange: move |e| {
                                         if let Some(d) = payment_editor.write().as_mut() { d.tax_ndfl = e.checked(); }
                                     } }
-                                span { "NDFL" }
+                                span { if lang == models::Language::Russian { "НДФЛ" } else { "NDFL" } }
                             }
                             label { class: "check-row tax-option",
                                 input { r#type: "checkbox", checked: pd.tax_fszn,
                                     onchange: move |e| {
                                         if let Some(d) = payment_editor.write().as_mut() { d.tax_fszn = e.checked(); }
                                     } }
-                                span { "FSZN" }
+                                span { if lang == models::Language::Russian { "ФСЗН" } else { "FSZN" } }
                             }
                             label { class: "check-row tax-option",
                                 input { r#type: "checkbox", checked: pd.tax_union,
                                     onchange: move |e| {
                                         if let Some(d) = payment_editor.write().as_mut() { d.tax_union = e.checked(); }
                                     } }
-                                span { "Trade Union" }
+                                span { {i18n::tr(lang, "Trade union")} }
                             }
                         }
                     }
@@ -1799,7 +1902,8 @@ fn App() -> Element {
         if open == ActiveWindow::OtherPayments {
             if payment_delete().is_some() {
                 Modal {
-                    title: "Delete payment",
+                    lang: lang,
+                    title: i18n::tr(lang, "Delete payment").to_string(),
                     on_close: move |_| payment_delete.set(None),
                     on_apply: move |_| {
                         let Some(p) = payment_delete() else { return; };
@@ -1811,25 +1915,43 @@ fn App() -> Element {
                         payment_delete.set(None);
                     },
                     show_apply: true,
-                    apply_label: Some("Yes".to_string()),
-                    close_label: Some("No".to_string()),
+                    apply_label: Some(i18n::tr(lang, "Yes").to_string()),
+                    close_label: Some(i18n::tr(lang, "No").to_string()),
                     nested: true,
 
-                    p { class: "confirm-text", "Are you sure you want to delete this payment?" }
+                    p { class: "confirm-text", {i18n::tr(lang, "Are you sure you want to delete this payment?")} }
                 }
             }
         }
 
         if open == ActiveWindow::Precision {
             Modal {
-                title: "Rounding precision",
+                lang: lang,
+                title: i18n::tr(lang, "Rounding precision").to_string(),
                 on_close: move |_| active.set(ActiveWindow::None),
                 on_apply: move |_| {},
 
-                div { class: "hint",
-                    "Choose how many digits after the decimal comma are kept in final results."
+                button {
+                    r#type: "button",
+                    role: "switch",
+                    aria_checked: if lang == models::Language::Russian { "true" } else { "false" },
+                    aria_label: i18n::tr(lang, "Interface language"),
+                    title: i18n::tr(lang, "Switch interface language between English and Russian"),
+                    class: if lang == models::Language::Russian { "preset-row precision-row language-toggle active" } else { "preset-row precision-row language-toggle" },
+                    onclick: move |_| {
+                        let mut st = state.write();
+                        st.language = match st.language { models::Language::English => models::Language::Russian, models::Language::Russian => models::Language::English };
+                    },
+                    span { class: "precision-copy",
+                        span { class: "preset-name", {i18n::tr(lang, "Language")} }
+                        span { class: "precision-desc", {match lang { models::Language::English => "English", models::Language::Russian => "Русский" }} }
+                    }
+                    span { class: "money-display-switch", aria_hidden: "true" }
                 }
-                div { class: "preset-list precision-list", role: "radiogroup", aria_label: "Rounding precision",
+                div { class: "hint",
+                    {i18n::tr(lang, "Choose how many digits after the decimal comma are kept in final results.")}
+                }
+                div { class: "preset-list precision-list", role: "radiogroup", aria_label: i18n::tr(lang, "Rounding precision"),
                     for option in Precision::ALL {
                         button {
                             r#type: "button",
@@ -1840,8 +1962,8 @@ fn App() -> Element {
                                 apply_precision(&mut state.write(), option);
                             },
                             span { class: "precision-copy",
-                                span { class: "preset-name", "{option.label()}" }
-                                span { class: "precision-desc", "{option.description()}" }
+                                span { class: "preset-name", {i18n::precision_label(lang, option)} }
+                                span { class: "precision-desc", {i18n::precision_description(lang, option)} }
                             }
                             if precision == option {
                                 span { class: "preset-check", aria_hidden: "true", "✓" }
@@ -1850,13 +1972,13 @@ fn App() -> Element {
                     }
                 }
                 div { class: "hint",
-                    "Applies to every month, hourly rate, tax and norm. The selected precision is saved immediately."
+                    {i18n::tr(lang, "Applies to every month, hourly rate, tax and norm. The selected precision is saved immediately.")}
                 }
                 button {
                     r#type: "button",
                     role: "switch",
                     aria_checked: if s.show_money_in_hundredths { "true" } else { "false" },
-                    aria_label: "Show money to hundredths",
+                    aria_label: i18n::tr(lang, "Show money to hundredths"),
                     class: if s.show_money_in_hundredths {
                         "preset-row precision-row money-display-toggle active"
                     } else {
@@ -1864,33 +1986,34 @@ fn App() -> Element {
                     },
                     onclick: move |_| toggle_money_hundredths(&mut state.write()),
                     span { class: "precision-copy",
-                        span { class: "preset-name", "Show money to hundredths" }
+                        span { class: "preset-name", {i18n::tr(lang, "Show money to hundredths")} }
                         span { class: "precision-desc",
                             if s.show_money_in_hundredths {
-                                "On · BYN amounts and money rates have 2 decimal places"
+                                {i18n::tr(lang, "On · BYN amounts and money rates have 2 decimal places")}
                             } else {
-                                "Off · BYN amounts follow the selected precision"
+                                {i18n::tr(lang, "Off · BYN amounts follow the selected precision")}
                             }
                         }
                     }
                     span { class: "money-display-switch", aria_hidden: "true" }
                 }
                 div { class: "hint precision-display-note",
-                    "Display only. Calculations and saved norms and targets keep the selected rounding precision."
+                    {i18n::tr(lang, "Display only. Calculations and saved norms and targets keep the selected rounding precision.")}
                 }
                 div { class: "hint precision-note",
-                    "Intermediate calculations keep their guard digits. Entered norms and targets are rounded to the selected places."
+                    {i18n::tr(lang, "Intermediate calculations keep their guard digits. Entered norms and targets are rounded to the selected places.")}
                 }
             }
         }
 
         if open == ActiveWindow::Settings {
             Modal {
-                title: "Additional settings",
+                lang: lang,
+                title: i18n::tr(lang, "Additional settings").to_string(),
                 on_close: move |_| active.set(ActiveWindow::None),
                 on_apply: move |_| {},
 
-                div { class: "hint", "Select a section to open it in a separate window." }
+                div { class: "hint", {i18n::tr(lang, "Select a section to open it in a separate window.")} }
                 div { class: "settings-list",
                     for (section, title, description) in SETTINGS_ITEMS {
                         button {
@@ -1902,8 +2025,8 @@ fn App() -> Element {
                                 active.set(ActiveWindow::from_section(section));
                             },
                             span { class: "settings-row-text",
-                                span { class: "settings-row-title", "{title}" }
-                                span { class: "settings-row-desc", "{description}" }
+                                span { class: "settings-row-title", {i18n::tr(lang, title)} }
+                                span { class: "settings-row-desc", {i18n::tr(lang, description)} }
                             }
                             svg {
                                 class: "icon settings-row-chevron",
@@ -1925,7 +2048,8 @@ fn App() -> Element {
 
         if open == ActiveWindow::Ndfl {
             Modal {
-                title: "Income tax (NDFL)",
+                lang: lang,
+                title: i18n::tr(lang, "Income tax (NDFL)").to_string(),
                 on_close: move |_| active.set(ActiveWindow::None),
                 on_apply: move |_| {
                     let draft_value = draft();
@@ -1936,28 +2060,28 @@ fn App() -> Element {
                 },
                 show_apply: true,
 
-                CheckRow { label: "Withhold income tax", value: d.tax.ndfl_enabled,
+                CheckRow { label: i18n::tr(lang, "Withhold income tax").to_string(), value: d.tax.ndfl_enabled,
                     on_toggle: move |v| draft.write().tax.ndfl_enabled = v }
                 if d.tax.ndfl_enabled {
                     div { class: "field small",
-                        span { class: "field-prefix", "Rate" }
+                        span { class: "field-prefix", {i18n::tr(lang, "Rate")} }
                         input { r#type: "text", inputmode: "decimal",
                             value: "{(d.tax.ndfl_rate * 100.0)}",
                             oninput: move |e| draft.write().tax.ndfl_rate = parse_money(&e.value()) / 100.0 }
                         span { class: "unit", "%" }
                     }
-                    CheckRow { label: "Progressive", value: d.tax.ndfl_progressive,
+                    CheckRow { label: i18n::tr(lang, "Progressive").to_string(), value: d.tax.ndfl_progressive,
                         on_toggle: move |v| draft.write().tax.ndfl_progressive = v }
                     if d.tax.ndfl_progressive {
                         div { class: "field small",
-                            span { class: "field-prefix", "Above" }
+                            span { class: "field-prefix", {i18n::tr(lang, "Above")} }
                             input { r#type: "text", inputmode: "decimal",
                                 value: "{d.tax.ndfl_prog_threshold}",
                                 oninput: move |e| draft.write().tax.ndfl_prog_threshold = parse_money(&e.value()) }
                             span { class: "unit", "BYN" }
                         }
                         div { class: "field small",
-                            span { class: "field-prefix", "Rate" }
+                            span { class: "field-prefix", {i18n::tr(lang, "Rate")} }
                             input { r#type: "text", inputmode: "decimal",
                                 value: "{(d.tax.ndfl_prog_rate * 100.0)}",
                                 oninput: move |e| draft.write().tax.ndfl_prog_rate = parse_money(&e.value()) / 100.0 }
@@ -1970,7 +2094,8 @@ fn App() -> Element {
 
         if open == ActiveWindow::Deduction {
             Modal {
-                title: "Standard deduction",
+                lang: lang,
+                title: i18n::tr(lang, "Standard deduction").to_string(),
                 on_close: move |_| active.set(ActiveWindow::None),
                 on_apply: move |_| {
                     let draft_value = draft();
@@ -1981,22 +2106,23 @@ fn App() -> Element {
                 },
                 show_apply: true,
 
-                CheckRow { label: "Apply when income ≤ 31.35 × base value", value: d.tax.std_deduction,
+                CheckRow { label: i18n::tr(lang, "Apply when income ≤ 31.35 × base value").to_string(), value: d.tax.std_deduction,
                     on_toggle: move |v| draft.write().tax.std_deduction = v }
                 div { class: "field small",
-                    span { class: "field-prefix", "Base value" }
+                    span { class: "field-prefix", {i18n::tr(lang, "Base value")} }
                     input { r#type: "text", inputmode: "decimal",
                         value: "{d.tax.base_value}",
                         oninput: move |e| draft.write().tax.base_value = parse_money(&e.value()) }
                     span { class: "unit", "BYN" }
                 }
-                div { class: "hint", "Deduction = base value × 4.8 = {money.fmt_money(d.tax.base_value * 4.8)}" }
+                div { class: "hint", {if lang == models::Language::Russian { format!("Вычет = базовая величина × 4,8 = {}", money.fmt_money(d.tax.base_value * 4.8)) } else { format!("Deduction = base value × 4.8 = {}", money.fmt_money(d.tax.base_value * 4.8)) }} }
             }
         }
 
         if open == ActiveWindow::Children {
             Modal {
-                title: "Children",
+                lang: lang,
+                title: i18n::tr(lang, "Children").to_string(),
                 on_close: move |_| active.set(ActiveWindow::None),
                 on_apply: move |_| {
                     let draft_value = draft();
@@ -2008,14 +2134,14 @@ fn App() -> Element {
                 show_apply: true,
 
                 div { class: "field small",
-                    span { class: "field-prefix", "Count" }
+                    span { class: "field-prefix", {i18n::tr(lang, "Count")} }
                     input { r#type: "text", inputmode: "numeric",
                         value: "{d.tax.children}",
                         oninput: move |e| draft.write().tax.children = e.value().parse().unwrap_or(0) }
-                    span { class: "unit", "children" }
+                    span { class: "unit", {i18n::tr(lang, "children")} }
                 }
                 div { class: "field small",
-                    span { class: "field-prefix", "Per child" }
+                    span { class: "field-prefix", {i18n::tr(lang, "Per child")} }
                     input { r#type: "text", inputmode: "decimal",
                         value: "{d.tax.child_deduction}",
                         oninput: move |e| draft.write().tax.child_deduction = parse_money(&e.value()) }
@@ -2026,7 +2152,8 @@ fn App() -> Element {
 
         if open == ActiveWindow::Funds {
             Modal {
-                title: "FSZN & trade union",
+                lang: lang,
+                title: i18n::tr(lang, "FSZN & trade union").to_string(),
                 on_close: move |_| active.set(ActiveWindow::None),
                 on_apply: move |_| {
                     let draft_value = draft();
@@ -2037,16 +2164,17 @@ fn App() -> Element {
                 },
                 show_apply: true,
 
-                CheckRow { label: "FSZN 1%", value: d.tax.fszn_enabled,
+                CheckRow { label: i18n::tr(lang, "FSZN 1%").to_string(), value: d.tax.fszn_enabled,
                     on_toggle: move |v| draft.write().tax.fszn_enabled = v }
-                CheckRow { label: "Trade union 1%", value: d.tax.union_enabled,
+                CheckRow { label: i18n::tr(lang, "Trade union 1%").to_string(), value: d.tax.union_enabled,
                     on_toggle: move |v| draft.write().tax.union_enabled = v }
             }
         }
 
         if open == ActiveWindow::Schedule {
             Modal {
-                title: "Weekly schedule",
+                lang: lang,
+                title: i18n::tr(lang, "Weekly schedule").to_string(),
                 on_close: move |_| active.set(ActiveWindow::None),
                 on_apply: move |_| {
                     let draft_value = draft();
@@ -2057,8 +2185,8 @@ fn App() -> Element {
                 },
                 show_apply: true,
 
-                div { class: "hint", "Hours per day for each day of the week" }
-                for (i, name) in DAY_NAMES.iter().enumerate() {
+                div { class: "hint", {i18n::tr(lang, "Hours per day for each day of the week")} }
+                for (i, name) in i18n::weekday_names(lang).iter().enumerate() {
                     div { class: "field",
                         span { class: "field-prefix", "{name}" }
                         input { r#type: "text", inputmode: "decimal",
@@ -2070,13 +2198,14 @@ fn App() -> Element {
                         span { class: "unit", "h" }
                     }
                 }
-                div { class: "hint", "Total per week: {d.schedule.hours.iter().sum::<f32>()} h" }
+                div { class: "hint", {if lang == models::Language::Russian { format!("Всего за неделю: {} ч", d.schedule.hours.iter().sum::<f32>()) } else { format!("Total per week: {} h", d.schedule.hours.iter().sum::<f32>()) }} }
             }
         }
 
         if open == ActiveWindow::Presets {
             Modal {
-                title: "Quick presets",
+                lang: lang,
+                title: i18n::tr(lang, "Quick presets").to_string(),
                 on_close: move |_| active.set(ActiveWindow::None),
                 on_apply: move |_| {
                     let draft_value = draft();
@@ -2087,7 +2216,7 @@ fn App() -> Element {
                 },
                 show_apply: true,
 
-                div { class: "hint", "Choose a ready-made tax preset." }
+                div { class: "hint", {i18n::tr(lang, "Choose a ready-made tax preset.")} }
                 div { class: "preset-list",
                     for preset in TaxPreset::ALL {
                         button {
@@ -2100,15 +2229,15 @@ fn App() -> Element {
                                 }
                                 preset_choice.set(Some(preset));
                             },
-                            span { class: "preset-name", "{preset.label()}" }
+                            span { class: "preset-name", {i18n::tax_preset_label(lang, preset)} }
                             if preset_choice() == Some(preset) {
                                 span { class: "preset-check", "✓" }
                             }
                         }
                     }
                 }
-                div { class: "hint", "Current: {d.tax.summary()}." }
-                div { class: "hint", "The preset changes only taxes and withholdings; the weekly schedule stays unchanged." }
+                div { class: "hint", {if lang == models::Language::Russian { format!("Сейчас: {}.", i18n::tax_summary(lang, &d.tax)) } else { format!("Current: {}.", d.tax.summary()) }} }
+                div { class: "hint", {i18n::tr(lang, "The preset changes only taxes and withholdings; the weekly schedule stays unchanged.")} }
             }
         }
     }
@@ -2163,6 +2292,7 @@ fn Modal(
     title: String,
     on_close: EventHandler<()>,
     on_apply: EventHandler<()>,
+    #[props(default)] lang: models::Language,
     #[props(default)] show_apply: bool,
     #[props(default)] nested: bool,
     #[props(default)]
@@ -2171,8 +2301,8 @@ fn Modal(
     apply_label: Option<String>,
     children: Element,
 ) -> Element {
-    let close_text = close_label.unwrap_or_else(|| "Close".to_string());
-    let apply_text = apply_label.unwrap_or_else(|| "Apply".to_string());
+    let close_text = close_label.unwrap_or_else(|| i18n::tr(lang, "Close").to_string());
+    let apply_text = apply_label.unwrap_or_else(|| i18n::tr(lang, "Apply").to_string());
     let overlay_class = if nested { "overlay nested" } else { "overlay" };
     rsx! {
         // The overlay starts below the sticky header, so the header icons stay
@@ -2193,7 +2323,7 @@ fn Modal(
                     button {
                         r#type: "button",
                         class: "icon-btn modal-close",
-                        aria_label: "Close window",
+                        aria_label: i18n::tr(lang, "Close window"),
                         onclick: move |_| on_close.call(()),
                         span { class: "icon-frame",
                             svg {
@@ -2641,5 +2771,71 @@ mod tests {
         let visible_deduction = MoneyDisplay::new(Precision::HundredThousandths, true).fmt_money(0.006);
         assert_eq!(visible_deduction, "0,01");
         assert_eq!(money_with_display_plus(&visible_deduction), "+0,01");
+    }
+
+    #[test]
+    fn confirming_unchanged_hourly_rate_is_a_complete_noop_and_rejects_invalid_text() {
+        let mut state = AppState::default();
+        state.current_year = 2026;
+        state.current_month = Month::December;
+        let mut md = MonthData::new_month();
+        md.base_salary = "1000".into();
+        md.gross_salary = "1600".into();
+        state.months.insert(state.current_key(), md);
+        let before = state.clone();
+        let displayed = calc::compute(&state).net_hourly_rate;
+        let draft = precision::edit_hours(displayed, state.precision);
+        assert!(!commit_hourly_rate(&mut state, &draft, None));
+        assert_eq!(state, before);
+        assert!(!commit_hourly_rate(&mut state, "not a number", None));
+        assert_eq!(state, before);
+        assert_eq!(state.current_ref().unwrap().net_hourly_target, None);
+        assert!(displayed > 0.0);
+    }
+
+    #[test]
+    fn only_a_new_hourly_rate_activates_or_updates_the_target() {
+        let mut state = AppState::default();
+        state.current_year = 2026;
+        state.current_month = Month::December;
+        let mut md = MonthData::new_month();
+        md.base_salary = "1000".into();
+        md.gross_salary = "1600".into();
+        state.months.insert(state.current_key(), md);
+        assert!(commit_hourly_rate(&mut state, "15", None));
+        let first = calc::compute(&state);
+        assert!(first.gross_derived);
+        assert!((first.net_hourly_rate - 15.0).abs() < 0.0001);
+        let saved = state.clone();
+        // Reopening a saved target and confirming its existing value changes nothing.
+        assert!(!commit_hourly_rate(&mut state, "15", Some(15.0)));
+        assert_eq!(state, saved);
+        assert!(commit_hourly_rate(&mut state, "16", Some(15.0)));
+        assert!((calc::compute(&state).net_hourly_rate - 16.0).abs() < 0.0001);
+        // Invalid text never erases or rewrites the saved target.
+        let stable = state.clone();
+        assert!(!commit_hourly_rate(&mut state, "abc", Some(16.0)));
+        assert_eq!(state, stable);
+    }
+
+    #[test]
+    fn custom_overtime_rate_disables_green_target_editing_but_keeps_it_stored() {
+        let mut state = AppState::default();
+        state.current_year = 2026;
+        state.current_month = Month::December;
+        let mut md = MonthData::new_month();
+        md.base_salary = "1000".into();
+        md.gross_salary = "1600".into();
+        md.net_hourly_target = Some(15.0);
+        md.overtime_gross_rate = "10".into();
+        state.months.insert(state.current_key(), md);
+        let before = state.clone();
+        assert!(!commit_hourly_rate(&mut state, "20", Some(15.0)));
+        assert_eq!(state, before);
+        assert_eq!(state.current_ref().unwrap().net_hourly_target, Some(15.0));
+        assert_eq!(calc::compute(&state).income_mode, calc::IncomeMode::ManualGross);
+        state.current_mut().gross_salary = "1700".into();
+        assert!(!commit_hourly_rate(&mut state, "20", None));
+        assert_eq!(calc::compute(&state).gross, 1700.0);
     }
 }

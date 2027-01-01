@@ -8,11 +8,35 @@ use crate::holidays;
 use crate::precision::{self, decimal_from_f64, decimal_signed_or_zero, decimal_to_f64, decimal_unsigned_or_zero, round_decimal, terminal};
 use rust_decimal::Decimal;
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum IncomeMode {
+    /// A non-empty manual GROSS is the final monthly total.
+    ManualGross,
+    /// GROSS is accrued from base, paid overtime and other payments.
+    BaseAccrual,
+    /// GROSS is derived from the saved net hourly target (legacy or explicit).
+    HourlyTarget,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum OvertimeRateSource {
+    /// The old proportional share of the entered/generated gross.
+    DerivedShare,
+    /// The user's own gross overtime rate multiplied by the RATE coefficient.
+    ManualGrossRate,
+    /// Base accrual without a user-supplied rate: hours are tracked, pay is zero.
+    Unpaid,
+}
+
 pub struct Stats {
-    /// Manually entered total gross. It already includes Base salary and Other payments.
+    /// Final monthly gross for the active income mode. In ManualGross it is
+    /// the entered total; in BaseAccrual it is base + overtime pay + payments;
+    /// in HourlyTarget it is derived from the net hourly target.
     pub gross: f64,
     /// True when `gross` was derived from `MonthData::net_hourly_target`.
     pub gross_derived: bool,
+    pub income_mode: IncomeMode,
+    pub overtime_rate_source: OvertimeRateSource,
     pub working_days: u32,
     /// Regular hours selected for hourly accounting: either the actual
     /// timesheet hours or the resolved average monthly norm.
@@ -22,7 +46,7 @@ pub struct Stats {
     pub actual_working_hours: f64,
     pub overtime_hours: f64,
     pub overtime_rate: f64,
-    /// Reference gross share of the entered Gross attributable to overtime.
+    /// Overtime gross pay for the active mode.
     pub overtime_pay: f64,
     pub total_hours: f64,
     pub net: f64,
@@ -33,17 +57,18 @@ pub struct Stats {
     /// Reference gross share of the entered Gross attributable to regular working hours.
     #[allow(dead_code)]
     pub working_hours_pay: f64,
-    /// Gross amount left for hours after removing Base and Other payments before taxes.
+    /// Legacy pools used by the derived/manual-share hourly model. In the new
+    /// component modes these mirror the regular gross and reference net pools.
     #[allow(dead_code)]
     pub gross_hours_pool: f64,
     /// After-tax hours-only pool used for the net hourly rate.
     #[allow(dead_code)]
     pub hours_net_pool: f64,
-    /// Take-home pay for one regular hour, excluding Base and Other payments.
+    /// Reference take-home pay for one regular hour in the active mode.
     pub net_hourly_rate: f64,
     /// Gross pay for one regular hour, before withholding.
     pub gross_hourly_rate: f64,
-    /// After-tax reference share of the entered Gross attributable to overtime.
+    /// After-tax reference for overtime under the flat withholding factor.
     pub net_overtime_pay: f64,
     /// Other payments before taxes.
     #[allow(dead_code)]
@@ -187,6 +212,15 @@ fn weekday_idx(w: Weekday) -> usize {
     }
 }
 
+/// Maximum overtime on one calendar date. Calendar weekdays (Mon-Fri) allow
+/// four hours, Saturday and Sunday allow twelve. A holiday does not change
+/// the weekday limit.
+pub fn overtime_day_limit(year: i32, month: Month, day: u8) -> f64 {
+    let date = NaiveDate::from_ymd_opt(year, month.index() + 1, day as u32)
+        .expect("day belongs to the month");
+    if weekday_idx(date.weekday()) >= 5 { 12.0 } else { 4.0 }
+}
+
 #[cfg(test)]
 fn round2(v: f64) -> f64 { (v * 100.0).round() / 100.0 }
 
@@ -228,6 +262,7 @@ fn make_day_info(
     if !work_hours.is_finite() || work_hours < 0.0 { work_hours = 0.0; }
     let mut overtime_hours = entry.map(|e| e.overtime_hours).unwrap_or(0.0);
     if !overtime_hours.is_finite() || overtime_hours < 0.0 { overtime_hours = 0.0; }
+    overtime_hours = overtime_hours.min(overtime_day_limit(year, month, day));
     DayInfo { day, weekday_idx: wi, holiday, work_hours, overtime_hours }
 }
 
@@ -483,6 +518,9 @@ pub fn derive_gross_for_hourly_target(
     schedule: &WorkSchedule, tax: &TaxSettings, average_month_hours: f64,
     precision: Precision,
 ) -> Option<Decimal> {
+    if manual_overtime_rate(md, precision).is_some() {
+        return None;
+    }
     let raw_target = md.net_hourly_target?;
     if !raw_target.is_finite() || raw_target <= 0.0 {
         return None;
@@ -507,6 +545,13 @@ pub fn derive_gross_for_hourly_target(
     } else {
         None
     }
+}
+
+/// The user's own gross overtime rate normalized to the selected precision.
+/// Empty, invalid and values rounding to zero all mean "not set".
+fn manual_overtime_rate(md: &MonthData, precision: Precision) -> Option<Decimal> {
+    let rate = round_decimal(decimal_unsigned_or_zero(&md.overtime_gross_rate), precision);
+    (rate > Decimal::ZERO).then_some(rate)
 }
 
 pub fn compute(state: &AppState) -> Stats {
@@ -539,14 +584,15 @@ pub fn compute_for_precision(
     let released = |value: Decimal| decimal_to_f64(rounded(value));
     let base_salary = rounded(decimal_unsigned_or_zero(&md.base_salary));
     let manual_gross = rounded(decimal_unsigned_or_zero(&md.gross_salary));
-    let derived_gross = derive_gross_for_hourly_target(
-        md, month, year, schedule, tax, average_month_hours, precision,
-    );
-    let gross_derived = derived_gross.is_some();
-    let gross_decimal = match derived_gross {
-        Some(value) => value,
-        None if md.net_hourly_target.is_some() => Decimal::ZERO,
-        None => manual_gross,
+    let custom_rate = manual_overtime_rate(md, precision);
+    let target_active = md.net_hourly_target.is_some() && custom_rate.is_none();
+    let manual_total_entered = !md.gross_salary.trim().is_empty();
+    let income_mode = if target_active {
+        IncomeMode::HourlyTarget
+    } else if manual_total_entered {
+        IncomeMode::ManualGross
+    } else {
+        IncomeMode::BaseAccrual
     };
     let days = month_days(md, month, year, schedule);
     let working_days = days.iter().filter(|day| day.work_hours > 0.0).count() as u32;
@@ -557,32 +603,98 @@ pub fn compute_for_precision(
     let overtime_rate_decimal = decimal_from_f64(overtime_rate);
     let total_hours = rounded(working_hours + overtime_hours);
     let weighted_hours = working_hours + overtime_hours * overtime_rate_decimal;
-
+    let payments_for_total = if income_mode == IncomeMode::BaseAccrual {
+        decimal_payments(md, &days, month.days_in_month(year), tax, precision)
+    } else {
+        DecimalPayments::default()
+    };
+    let manual_overtime_raw = custom_rate
+        .map(|rate| overtime_hours * rate * overtime_rate_decimal)
+        .unwrap_or(Decimal::ZERO);
+    let manual_overtime_gross = rounded(manual_overtime_raw);
+    let derived_gross = if income_mode == IncomeMode::HourlyTarget {
+        derive_gross_for_hourly_target(md, month, year, schedule, tax, average_month_hours, precision)
+    } else {
+        None
+    };
+    let gross_derived = derived_gross.is_some();
+    let gross_decimal = match income_mode {
+        IncomeMode::HourlyTarget => match derived_gross {
+            Some(value) => value,
+            None => Decimal::ZERO,
+        },
+        IncomeMode::ManualGross => manual_gross,
+        IncomeMode::BaseAccrual => rounded(max_zero(
+            base_salary + manual_overtime_gross + payments_for_total.gross,
+        )),
+    };
     let has_gross = gross_decimal > Decimal::ZERO;
     let payments = if has_gross {
         decimal_payments(md, &days, month.days_in_month(year), tax, precision)
     } else {
         DecimalPayments::default()
     };
-    let salary_part = max_zero(gross_decimal - payments.gross);
+    let salary_part = if income_mode == IncomeMode::BaseAccrual {
+        base_salary + manual_overtime_gross
+    } else {
+        max_zero(gross_decimal - payments.gross)
+    };
     let tr = if has_gross { decimal_taxes(salary_part, tax) } else { DecimalTaxes::default() };
 
-    let gross_hours_pool = max_zero(gross_decimal - base_salary - payments.gross);
-    let hours_net_pool = max_zero((gross_decimal - base_salary) * decimal_salary_factor(tax) - payments.net);
-    let (net_rate_raw, gross_rate_raw, working_pay_raw, overtime_gross_raw, overtime_net_raw) =
+    let salary_factor = decimal_salary_factor(tax);
+    let overtime_rate_source = match income_mode {
+        IncomeMode::BaseAccrual if custom_rate.is_some() => OvertimeRateSource::ManualGrossRate,
+        IncomeMode::BaseAccrual => OvertimeRateSource::Unpaid,
+        IncomeMode::ManualGross if custom_rate.is_some() => OvertimeRateSource::ManualGrossRate,
+        _ => OvertimeRateSource::DerivedShare,
+    };
+    let component_mode = income_mode == IncomeMode::BaseAccrual
+        || (income_mode == IncomeMode::ManualGross && custom_rate.is_some());
+    let (
+        gross_rate_raw, net_rate_raw, working_pay_raw, hours_gross_pool, hours_net_pool_value,
+        overtime_gross_raw, overtime_net_raw,
+    ) = if component_mode {
+        let regular_pool = if income_mode == IncomeMode::BaseAccrual {
+            base_salary
+        } else {
+            max_zero(gross_decimal - payments.gross - manual_overtime_gross)
+        };
+        let (gross_rate, net_rate) = if working_hours > Decimal::ZERO {
+            (regular_pool / working_hours, regular_pool * salary_factor / working_hours)
+        } else {
+            (Decimal::ZERO, Decimal::ZERO)
+        };
+        (
+            gross_rate,
+            net_rate,
+            regular_pool,
+            regular_pool,
+            regular_pool * salary_factor,
+            manual_overtime_raw,
+            manual_overtime_raw * salary_factor,
+        )
+    } else {
+        let gross_hours_pool = max_zero(gross_decimal - base_salary - payments.gross);
+        let hours_net_pool = max_zero((gross_decimal - base_salary) * salary_factor - payments.net);
         if weighted_hours > Decimal::ZERO {
             let gross_rate = gross_hours_pool / weighted_hours;
             let net_rate = hours_net_pool / weighted_hours;
             (
-                net_rate,
                 gross_rate,
+                net_rate,
                 gross_hours_pool * working_hours / weighted_hours,
+                gross_hours_pool,
+                hours_net_pool,
                 gross_rate * overtime_hours * overtime_rate_decimal,
                 net_rate * overtime_hours * overtime_rate_decimal,
             )
         } else {
-            (Decimal::ZERO, Decimal::ZERO, Decimal::ZERO, Decimal::ZERO, Decimal::ZERO)
-        };
+            (
+                Decimal::ZERO, Decimal::ZERO, Decimal::ZERO, gross_hours_pool, hours_net_pool,
+                Decimal::ZERO, Decimal::ZERO,
+            )
+        }
+    };
 
     let net_hourly_rate = released(net_rate_raw);
     let gross_hourly_rate = released(gross_rate_raw);
@@ -603,6 +715,8 @@ pub fn compute_for_precision(
     Stats {
         gross: decimal_to_f64(gross_decimal),
         gross_derived,
+        income_mode,
+        overtime_rate_source,
         working_days,
         working_hours: decimal_to_f64(working_hours),
         actual_working_hours: decimal_to_f64(actual_hours),
@@ -616,8 +730,8 @@ pub fn compute_for_precision(
         union: decimal_to_f64(union),
         deduction: decimal_to_f64(deduction),
         working_hours_pay,
-        gross_hours_pool: released(gross_hours_pool),
-        hours_net_pool: released(hours_net_pool),
+        gross_hours_pool: released(hours_gross_pool),
+        hours_net_pool: released(hours_net_pool_value),
         net_hourly_rate,
         gross_hourly_rate,
         net_overtime_pay,
@@ -672,7 +786,7 @@ fn apply_taxes(gross: f64, t: &TaxSettings) -> TaxResult {
 /// Apply manual OVERTIME HOURS input to the monthly timesheet.
 ///
 /// Increase: add the difference from the beginning of the month over working days of the
-/// timesheet (Mon-Fri, not a holiday, non-zero working hours), at most 12 overtime hours per day.
+/// timesheet (Mon-Fri, not a holiday, non-zero working hours), at most the calendar-day limit.
 /// Decrease: subtract the difference from the last day of the month that has overtime hours;
 /// working hours are never touched.
 pub fn set_manual_overtime_with_precision(
@@ -683,6 +797,17 @@ pub fn set_manual_overtime_with_precision(
     let unit = 10_f64.powi(-(precision.decimals() as i32));
     let target = if target.is_finite() { round(target.max(0.0)) } else { 0.0 };
     let days_in_month = month.days_in_month(year);
+    for (day, entry) in md.days.iter_mut() {
+        if *day < 1 || *day > days_in_month {
+            continue;
+        }
+        let limit = overtime_day_limit(year, month, *day);
+        entry.overtime_hours = if entry.overtime_hours.is_finite() {
+            round(entry.overtime_hours.max(0.0).min(limit))
+        } else {
+            0.0
+        };
+    }
     let current: f64 = md.days.iter()
         .filter(|(day, _)| **day >= 1 && **day <= days_in_month)
         .map(|(_, entry)| entry.overtime_hours.max(0.0))
@@ -696,8 +821,9 @@ pub fn set_manual_overtime_with_precision(
             if remaining <= 0.0 { break; }
             let info = make_day_info(md, month, year, schedule, day);
             if !info.is_working() { continue; }
-            let existing = md.days.get(&day).map(|e| e.overtime_hours.max(0.0)).unwrap_or(0.0);
-            let room = round((12.0 - existing).max(0.0));
+            let limit = overtime_day_limit(year, month, day);
+            let existing = md.days.get(&day).map(|e| e.overtime_hours.max(0.0)).unwrap_or(0.0).min(limit);
+            let room = round((limit - existing).max(0.0));
             if room <= 0.0 { continue; }
             let add = remaining.min(room);
             let new_value = round(existing + add);
@@ -727,6 +853,41 @@ pub fn set_manual_overtime(
     set_manual_overtime_with_precision(md, month, year, schedule, target, Precision::TenThousandths);
 }
 
+/// Normalize stored overtime to the calendar-day limits without touching regular
+/// hours. Returns true when at least one persisted value had to be limited.
+pub fn clamp_overtime(md: &mut MonthData, month: Month, year: i32) -> bool {
+    let last = month.days_in_month(year);
+    let mut changed = false;
+    for (day, entry) in md.days.iter_mut() {
+        if *day < 1 || *day > last {
+            continue;
+        }
+        let limit = overtime_day_limit(year, month, *day);
+        let normalized = if entry.overtime_hours.is_finite() {
+            entry.overtime_hours.max(0.0).min(limit)
+        } else {
+            0.0
+        };
+        if normalized != entry.overtime_hours {
+            entry.overtime_hours = normalized;
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// Read-only check used before writing the pre-update backup.
+pub fn overtime_needs_clamp(md: &MonthData, month: Month, year: i32) -> bool {
+    let last = month.days_in_month(year);
+    md.days.iter().any(|(day, entry)| {
+        if *day < 1 || *day > last {
+            return false;
+        }
+        let value = entry.overtime_hours;
+        !value.is_finite() || value < 0.0 || value > overtime_day_limit(year, month, *day)
+    })
+}
+
 /// Migrate old saved months: the legacy manually entered OVERTIME HOURS text becomes a
 /// monthly timesheet distribution. Idempotent: the legacy string is cleared after migration.
 pub fn migrate_state(state: &mut AppState) {
@@ -748,6 +909,7 @@ pub fn migrate_state(state: &mut AppState) {
     for key in keys {
         let (year, month) = AppState::parse_key(&key);
         let Some(md) = state.months.get_mut(&key) else { continue; };
+        clamp_overtime(md, month, year);
         if let Some(target) = md.net_hourly_target {
             let rounded = terminal(target, precision);
             md.net_hourly_target = (target.is_finite() && rounded > 0.0).then_some(rounded);
@@ -839,7 +1001,8 @@ mod tests {
         for day in 1..=4 {
             md.days.insert(day, DayEntry { work_hours: Some(4.0), overtime_hours: 0.0 });
         }
-        md.days.get_mut(&1).unwrap().overtime_hours = 10.0;
+        // Ten overtime hours are valid on Saturday 5 December 2026.
+        md.days.insert(5, DayEntry { work_hours: None, overtime_hours: 10.0 });
         md.payments.push(Payment {
             id: "1".into(),
             name: "Bonus".into(),
@@ -904,9 +1067,11 @@ mod tests {
 
         md.gross_salary.clear();
         let empty = compute_for(&md, Month::December, 2026, &schedule, &tax, 0.0);
-        assert_eq!(empty.gross, 0.0);
-        assert_eq!(empty.net, 0.0);
-        assert_eq!(empty.net_hourly_rate, 0.0);
+        assert_eq!(empty.gross, 1000.0);
+        assert_eq!(empty.income_mode, IncomeMode::BaseAccrual);
+        approx(empty.ndfl, 130.0);
+        approx(empty.net, 1000.0 - empty.ndfl - 10.0);
+        approx(empty.net_hourly_rate, 1000.0 * 0.86 / 176.0);
         assert_eq!(empty.overtime_pay, 0.0);
     }
 
@@ -933,17 +1098,24 @@ mod tests {
             ..Payment::default()
         });
 
-        for empty_gross in ["", "  ", "0", "."] {
-            md.gross_salary = empty_gross.into();
+        for blank_gross in ["", "  "] {
+            md.gross_salary = blank_gross.into();
             let s = compute_for(&md, Month::December, 2026, &schedule, &tax, 0.0);
-            assert_eq!(s.gross, 0.0, "input {empty_gross:?}");
-            assert_eq!(s.net, 0.0, "input {empty_gross:?}");
-            assert_eq!(s.ndfl, 0.0, "input {empty_gross:?}");
-            assert_eq!(s.fszen, 0.0, "input {empty_gross:?}");
-            assert_eq!(s.payments_gross, 0.0, "input {empty_gross:?}");
-            assert_eq!(s.payments_net, 0.0, "input {empty_gross:?}");
-            assert_eq!(s.net_hourly_rate, 0.0, "input {empty_gross:?}");
-            assert_eq!(s.overtime_pay, 0.0, "input {empty_gross:?}");
+            assert_eq!(s.income_mode, IncomeMode::BaseAccrual);
+            assert_eq!(s.gross, 1050.0, "input {blank_gross:?}");
+            approx(s.payments_gross, 50.0);
+            approx(s.payments_net, 37.0);
+            approx(s.payments_tax, 13.0);
+            assert!(s.net > 0.0);
+        }
+        for explicit_zero in ["0", "."] {
+            md.gross_salary = explicit_zero.into();
+            let s = compute_for(&md, Month::December, 2026, &schedule, &tax, 0.0);
+            assert_eq!(s.income_mode, IncomeMode::ManualGross);
+            assert_eq!(s.gross, 0.0, "input {explicit_zero:?}");
+            assert_eq!(s.net, 0.0, "input {explicit_zero:?}");
+            assert_eq!(s.ndfl, 0.0, "input {explicit_zero:?}");
+            assert_eq!(s.payments_gross, 0.0, "input {explicit_zero:?}");
         }
     }
 
@@ -1120,7 +1292,7 @@ mod tests {
         assert_eq!(s.overtime_pay, 0.0);
         assert_eq!(s.working_hours_pay, 0.0);
 
-        md.days.insert(1, DayEntry { work_hours: Some(0.0), overtime_hours: 5.0 });
+        md.days.insert(5, DayEntry { work_hours: Some(0.0), overtime_hours: 5.0 });
         md.overtime_preset = OvertimeRatePreset::Custom;
         md.overtime_custom = 0.0;
         let zero_coefficient = compute_for(&md, Month::December, 2026, &schedule, &tax, 0.0);
@@ -1137,7 +1309,7 @@ mod tests {
         let mut md = MonthData::new_default();
         md.base_salary = "1000".into();
         md.gross_salary = "1600".into();
-        md.days.insert(1, DayEntry { work_hours: None, overtime_hours: 10.0 });
+        md.days.insert(5, DayEntry { work_hours: None, overtime_hours: 10.0 });
         md.overtime_preset = OvertimeRatePreset::X1;
         let x1 = compute_for(&md, Month::December, 2026, &schedule, &tax, 0.0);
         md.overtime_preset = OvertimeRatePreset::X2;
@@ -1181,17 +1353,19 @@ mod tests {
     }
 
     #[test]
-    fn manual_overtime_increase_distributes_from_month_start_with_12h_cap() {
+    fn manual_overtime_increase_distributes_from_month_start_with_4h_weekday_cap() {
         let schedule = WorkSchedule::default();
         // March 2027 starts on Monday and has no holidays on 1-3 March.
         let mut md = MonthData::new_default();
         set_manual_overtime(&mut md, Month::March, 2027, &schedule, 25.5);
         let days = month_days(&md, Month::March, 2027, &schedule);
         let ot: Vec<f64> = days.iter().map(|d| d.overtime_hours).collect();
-        assert!((ot[0] - 12.0).abs() < 1e-9, "day 1: {}", ot[0]);
-        assert!((ot[1] - 12.0).abs() < 1e-9, "day 2: {}", ot[1]);
-        assert!((ot[2] - 1.5).abs() < 1e-9, "day 3: {}", ot[2]);
-        assert!(ot[3..].iter().all(|v| *v == 0.0));
+        for day in [1usize, 2, 3, 4, 5, 9] {
+            assert!((ot[day - 1] - 4.0).abs() < 1e-9, "day {day}: {}", ot[day - 1]);
+        }
+        assert!((ot[9] - 1.5).abs() < 1e-9, "day 10: {}", ot[9]);
+        assert!(ot[5..8].iter().all(|v| *v == 0.0), "weekend and holiday stay empty");
+        assert!(ot[10..].iter().all(|v| *v == 0.0));
         // Working hours were not changed.
         let work_sum: f64 = days.iter().map(|d| d.work_hours).sum();
         // March 2027 has 23 weekdays and one holiday (8 March), so 22 * 8 = 176 hours.
@@ -1212,17 +1386,19 @@ mod tests {
         assert_eq!(by_day(2), 0.0);
         assert_eq!(by_day(3), 0.0);
         assert_eq!(by_day(4), 0.0);
-        assert_eq!(by_day(5), 12.0);
-        assert_eq!(by_day(6), 1.0);
-        assert_eq!(by_day(7), 0.0);
-        // Capacity overflow is clamped: huge target never exceeds 12 per eligible working day.
+        assert_eq!(by_day(5), 4.0);
+        assert_eq!(by_day(6), 4.0);
+        assert_eq!(by_day(7), 0.0, "7 January is an enabled holiday");
+        assert_eq!(by_day(8), 4.0);
+        assert_eq!(by_day(11), 1.0);
+        // Capacity overflow is clamped: huge target never exceeds 4 per eligible working day.
         let mut md2 = MonthData::new_default();
         set_manual_overtime(&mut md2, Month::January, 2027, &schedule, 500.0);
         let days2 = month_days(&md2, Month::January, 2027, &schedule);
         let eligible = days2.iter().filter(|d| d.is_working()).count() as f64;
         let total: f64 = days2.iter().map(|d| d.overtime_hours).sum();
-        assert!((total - eligible * 12.0).abs() < 0.001);
-        assert!(days2.iter().all(|d| d.overtime_hours <= 12.0 + 1e-9));
+        assert!((total - eligible * 4.0).abs() < 0.001);
+        assert!(days2.iter().all(|d| d.overtime_hours <= 4.0 + 1e-9));
     }
 
     #[test]
@@ -1841,7 +2017,7 @@ mod tests {
         md.gross_salary = "3000".into();
         md.hours_basis = HoursBasis::Average;
         md.overtime_preset = OvertimeRatePreset::X2;
-        md.days.insert(1, DayEntry { work_hours: Some(8.0), overtime_hours: 5.0 });
+        md.days.insert(5, DayEntry { work_hours: Some(8.0), overtime_hours: 5.0 });
         // N = 90, O = 5, k = 2 => W = 100 weighted hours.
         for precision in Precision::ALL {
             let s = compute_for_precision(&md, Month::December, 2026, &schedule, &TaxSettings::default(), 90.0, precision);
@@ -1918,5 +2094,137 @@ mod tests {
         set_manual_overtime_with_precision(&mut md, Month::December, 2026, &schedule, 1.23456, Precision::TenThousandths);
         let stats = compute_for_precision(&md, Month::December, 2026, &schedule, &tax, 0.0, Precision::TenThousandths);
         assert_eq!(stats.overtime_hours, 1.2346);
+    }
+
+    #[test]
+    fn base_only_is_gross_and_produces_real_net_and_base_hourly_rate() {
+        let schedule = WorkSchedule::default();
+        let tax = TaxSettings::default();
+        let mut md = MonthData::new_default();
+        md.base_salary = "1000".into();
+        let s = compute_for(&md, Month::December, 2026, &schedule, &tax, 0.0);
+        assert_eq!(s.income_mode, IncomeMode::BaseAccrual);
+        assert_eq!(s.gross, 1000.0);
+        assert_eq!(s.overtime_rate_source, OvertimeRateSource::Unpaid);
+        approx(s.ndfl, (1000.0 - 177.6) * 0.13);
+        approx(s.fszen, 10.0);
+        approx(s.net, 883.088);
+        assert!((s.gross_hourly_rate - 1000.0 / 176.0).abs() < 0.0001);
+        assert!((s.net_hourly_rate - 1000.0 * 0.86 / 176.0).abs() < 0.0001);
+        assert_eq!(s.overtime_pay, 0.0);
+        assert_eq!(s.net_overtime_pay, 0.0);
+    }
+
+    #[test]
+    fn custom_gross_overtime_rate_is_multiplied_and_accrued_with_base_and_payments() {
+        let schedule = WorkSchedule::default();
+        let tax = TaxSettings::default();
+        let mut md = MonthData::new_default();
+        md.base_salary = "1000".into();
+        md.gross_salary.clear();
+        md.overtime_preset = OvertimeRatePreset::X15;
+        md.overtime_custom = 1.5;
+        md.overtime_gross_rate = "10".into();
+        // Saturday 5 December 2026 permits up to twelve overtime hours.
+        md.days.insert(5, DayEntry { work_hours: None, overtime_hours: 5.0 });
+        md.payments.push(Payment {
+            id: "bonus".into(), amount: "100".into(), frequency: PaymentFrequency::Monthly,
+            enabled: true, taxed: true, tax_ndfl: true, tax_fszn: false, tax_union: false,
+            ..Payment::default()
+        });
+        let s = compute_for(&md, Month::December, 2026, &schedule, &tax, 0.0);
+        assert_eq!(s.income_mode, IncomeMode::BaseAccrual);
+        assert_eq!(s.overtime_rate_source, OvertimeRateSource::ManualGrossRate);
+        assert_eq!(s.overtime_hours, 5.0);
+        approx(s.overtime_pay, 75.0);
+        approx(s.net_overtime_pay, 64.5);
+        approx(s.gross, 1175.0);
+        approx(s.payments_gross, 100.0);
+        approx(s.payments_tax, 13.0);
+        // Salary part 1000 + 75; the payment's own NDFL is charged separately.
+        approx(s.ndfl, (1075.0 - 177.6) * 0.13);
+        approx(s.fszen, 10.75);
+        approx(s.net, 1175.0 - s.ndfl - s.fszen - 13.0);
+        assert!((s.gross_hourly_rate - 1000.0 / 176.0).abs() < 0.0001);
+        assert!((s.net_hourly_rate - 1000.0 * 0.86 / 176.0).abs() < 0.0001);
+    }
+
+    #[test]
+    fn custom_rate_inside_manual_gross_is_only_a_share_and_does_not_change_monthly_totals() {
+        let schedule = WorkSchedule::default();
+        let tax = TaxSettings::default();
+        let mut md = MonthData::new_default();
+        md.base_salary = "1000".into();
+        md.gross_salary = "1600".into();
+        md.overtime_preset = OvertimeRatePreset::X15;
+        md.overtime_custom = 1.5;
+        md.days.insert(5, DayEntry { work_hours: None, overtime_hours: 5.0 });
+        let before = compute_for(&md, Month::December, 2026, &schedule, &tax, 0.0);
+        md.overtime_gross_rate = "10".into();
+        let after = compute_for(&md, Month::December, 2026, &schedule, &tax, 0.0);
+        assert_eq!(after.income_mode, IncomeMode::ManualGross);
+        assert_eq!(after.overtime_rate_source, OvertimeRateSource::ManualGrossRate);
+        assert_eq!(after.gross, before.gross);
+        assert_eq!(after.net, before.net);
+        assert_eq!(after.ndfl, before.ndfl);
+        assert_eq!(after.fszen, before.fszen);
+        approx(after.overtime_pay, 75.0);
+        approx(after.net_overtime_pay, 64.5);
+        approx(after.working_hours_pay, 1525.0);
+        assert!((after.gross_hourly_rate - 1525.0 / 176.0).abs() < 0.0001);
+        assert!((after.net_hourly_rate - 1525.0 * 0.86 / 176.0).abs() < 0.0001);
+        assert_eq!(md.gross_salary, "1600");
+
+        // An oversized payout cannot make the regular hourly reference negative.
+        md.overtime_gross_rate = "500".into();
+        let oversized = compute_for(&md, Month::December, 2026, &schedule, &tax, 0.0);
+        assert_eq!(oversized.gross, 1600.0);
+        assert_eq!(oversized.working_hours_pay, 0.0);
+        assert_eq!(oversized.gross_hourly_rate, 0.0);
+        assert!(oversized.gross_hourly_rate.is_finite());
+    }
+
+    #[test]
+    fn custom_rate_pauses_a_saved_target_and_manual_total_restores_without_rewriting_it() {
+        let schedule = WorkSchedule::default();
+        let tax = TaxSettings::default();
+        let mut md = MonthData::new_default();
+        md.base_salary = "1000".into();
+        md.gross_salary = "1600".into();
+        md.net_hourly_target = Some(15.0);
+        let targeted = compute_for(&md, Month::December, 2026, &schedule, &tax, 0.0);
+        assert_eq!(targeted.income_mode, IncomeMode::HourlyTarget);
+        assert!(targeted.gross_derived);
+        approx(targeted.net_hourly_rate, 15.0);
+        md.overtime_gross_rate = "10".into();
+        let paused = compute_for(&md, Month::December, 2026, &schedule, &tax, 0.0);
+        assert_eq!(paused.income_mode, IncomeMode::ManualGross);
+        assert!(!paused.gross_derived);
+        assert_eq!(paused.gross, 1600.0);
+        assert_eq!(md.net_hourly_target, Some(15.0));
+        md.overtime_gross_rate.clear();
+        let restored = compute_for(&md, Month::December, 2026, &schedule, &tax, 0.0);
+        assert_eq!(restored.income_mode, IncomeMode::HourlyTarget);
+        approx(restored.gross, targeted.gross);
+    }
+
+    #[test]
+    fn weekday_limit_is_four_weekend_limit_is_twelve_and_migration_backs_up_only_changes() {
+        assert_eq!(overtime_day_limit(2027, Month::March, 1), 4.0);
+        assert_eq!(overtime_day_limit(2027, Month::March, 6), 12.0);
+        assert_eq!(overtime_day_limit(2027, Month::March, 7), 12.0);
+        let schedule = WorkSchedule::default();
+        let mut md = MonthData::new_default();
+        md.days.insert(1, DayEntry { work_hours: Some(8.0), overtime_hours: 8.0 });
+        md.days.insert(6, DayEntry { work_hours: None, overtime_hours: 12.0 });
+        assert!(overtime_needs_clamp(&md, Month::March, 2027));
+        let computed = compute_for(&md, Month::March, 2027, &schedule, &TaxSettings::default(), 0.0);
+        assert_eq!(computed.overtime_hours, 16.0, "defensive read caps weekday at 4");
+        assert!(clamp_overtime(&mut md, Month::March, 2027));
+        assert_eq!(md.days[&1].overtime_hours, 4.0);
+        assert_eq!(md.days[&6].overtime_hours, 12.0);
+        assert_eq!(md.days[&1].work_hours, Some(8.0));
+        assert!(!clamp_overtime(&mut md, Month::March, 2027));
+        assert!(!overtime_needs_clamp(&md, Month::March, 2027));
     }
 }

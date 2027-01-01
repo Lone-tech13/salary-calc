@@ -7,13 +7,26 @@ const KEY: &str = "salary_calc_state_v4";
 
 #[cfg(target_arch = "wasm32")]
 pub fn load() -> AppState {
-    let mut state = web_sys::window()
+    let raw = web_sys::window()
         .and_then(|w| w.local_storage().ok().flatten())
-        .and_then(|s| s.get_item(KEY).ok().flatten())
-        .and_then(|j| serde_json::from_str(&j).ok())
-        .unwrap_or_default();
-    crate::calc::migrate_state(&mut state);
-    state
+        .and_then(|s| s.get_item(KEY).ok().flatten());
+    match raw {
+        Some(json) => parse_and_migrate(
+            &json,
+            |original| {
+                let backup_key = "salary_calc_state_v4_pre_1_5_0_backup";
+                web_sys::window()
+                    .and_then(|w| w.local_storage().ok().flatten())
+                    .map(|s| {
+                        s.get_item(backup_key).ok().flatten().is_some()
+                            || s.set_item(backup_key, original).is_ok()
+                            && s.get_item(backup_key).ok().flatten().as_deref() == Some(original)
+                    })
+                    .unwrap_or(false)
+            },
+        ),
+        None => AppState::default(),
+    }
 }
 #[cfg(target_arch = "wasm32")]
 pub fn save(state: &AppState) {
@@ -82,12 +95,55 @@ fn path() -> Option<PathBuf> {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn load_from(path: &Path) -> AppState {
-    let mut state = std::fs::read_to_string(path)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default();
+    let Some(raw) = std::fs::read_to_string(path).ok() else {
+        return AppState::default();
+    };
+    parse_and_migrate(&raw, |original| backup_before_migration(path, original))
+}
+
+/// True when migration would reduce at least one persisted overtime value.
+fn needs_overtime_backup(state: &AppState) -> bool {
+    state.months.iter().any(|(key, md)| {
+        let (year, month) = AppState::parse_key(key);
+        crate::calc::overtime_needs_clamp(md, month, year)
+    })
+}
+
+fn parse_and_migrate(raw: &str, write_backup: impl FnOnce(&str) -> bool) -> AppState {
+    let Ok(mut state) = serde_json::from_str::<AppState>(raw) else {
+        return AppState::default();
+    };
+    if needs_overtime_backup(&state) && !write_backup(raw) {
+        // Never silently replace unbacked-up history. The in-memory calculation
+        // still enforces the daily limits defensively; the next load retries.
+        return state;
+    }
     crate::calc::migrate_state(&mut state);
     state
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn backup_before_migration(path: &Path, original: &str) -> bool {
+    use std::io::Write;
+    let Some(dir) = path.parent() else { return false; };
+    let base = dir.join("state.pre-1.5.0.backup.json");
+    for attempt in 0..1000u32 {
+        let candidate = if attempt == 0 {
+            base.clone()
+        } else {
+            dir.join(format!("state.pre-1.5.0.{attempt}.backup.json"))
+        };
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&candidate) {
+            Ok(mut file) => return file.write_all(original.as_bytes()).is_ok(),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                if std::fs::read_to_string(&candidate).map(|s| s == original).unwrap_or(false) {
+                    return true;
+                }
+            }
+            Err(_) => return false,
+        }
+    }
+    false
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -137,10 +193,12 @@ mod tests {
         state.average_norms.insert(2031, 168.25);
         state.precision = crate::models::Precision::HundredThousandths;
         state.show_money_in_hundredths = true;
+        state.language = crate::models::Language::Russian;
         let mut md = crate::models::MonthData::new_default();
         md.base_salary = "1200".into();
         md.gross_salary = "1600".into();
         md.net_hourly_target = Some(12.34);
+        md.overtime_gross_rate = "10.12345".into();
         md.hours_basis = crate::models::HoursBasis::Average;
         md.days.insert(3, crate::models::DayEntry { work_hours: Some(6.5), overtime_hours: 1.5 });
         md.payments.push(crate::models::Payment {
@@ -208,9 +266,9 @@ mod tests {
         let total: f64 = days.iter().map(|d| d.overtime_hours).sum();
         assert!((total - 13.0).abs() < 0.001);
         let stats = crate::calc::compute_for(md, crate::models::Month::January, 2027, &schedule, &loaded.tax, 0.0);
-        assert_eq!(stats.gross, 0.0);
-        assert_eq!(stats.net, 0.0);
-        assert_eq!(stats.net_hourly_rate, 0.0);
+        assert_eq!(stats.gross, 880.0);
+        assert!(stats.net > 0.0);
+        assert!(stats.net_hourly_rate > 0.0);
         let _ = fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
     }
 
@@ -241,5 +299,46 @@ mod tests {
 
         assert_eq!(load_from(&path), AppState::default());
         let _ = fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
+    }
+
+    #[test]
+    fn overtime_migration_writes_exact_untouched_backup_before_clamping() {
+        let path = test_path("overtime-backup");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut state = AppState::default();
+        let mut md = crate::models::MonthData::new_default();
+        md.base_salary = "1000".into();
+        md.gross_salary = "1600".into();
+        md.days.insert(1, crate::models::DayEntry { work_hours: Some(8.0), overtime_hours: 9.0 });
+        state.months.insert("2027-03".into(), md);
+        let raw = serde_json::to_string(&state).unwrap();
+        fs::write(&path, &raw).unwrap();
+
+        let loaded = load_from(&path);
+        let month = loaded.months.get("2027-03").unwrap();
+        assert_eq!(month.days[&1].overtime_hours, 4.0);
+        assert_eq!(month.days[&1].work_hours, Some(8.0));
+        let backup = path.parent().unwrap().join("state.pre-1.5.0.backup.json");
+        assert_eq!(fs::read_to_string(&backup).unwrap(), raw);
+
+        // The next load no longer needs migration and must not overwrite the backup.
+        fs::write(&path, serde_json::to_string(&loaded).unwrap()).unwrap();
+        let again = load_from(&path);
+        assert_eq!(again.months["2027-03"].days[&1].overtime_hours, 4.0);
+        assert_eq!(fs::read_to_string(&backup).unwrap(), raw);
+        let _ = fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
+    }
+
+    #[test]
+    fn legacy_files_default_to_english_and_unset_overtime_rate() {
+        let mut value = serde_json::to_value(AppState::default()).unwrap();
+        let map = value.as_object_mut().unwrap();
+        map.remove("language");
+        let mut month = serde_json::to_value(crate::models::MonthData::new_default()).unwrap();
+        month.as_object_mut().unwrap().remove("overtime_gross_rate");
+        map.insert("months".into(), serde_json::json!({"2027-01": month}));
+        let state = parse_and_migrate(&serde_json::to_string(&value).unwrap(), |_| true);
+        assert_eq!(state.language, crate::models::Language::English);
+        assert!(state.months["2027-01"].overtime_gross_rate.is_empty());
     }
 }

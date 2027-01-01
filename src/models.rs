@@ -233,6 +233,10 @@ pub struct MonthData {
     /// calculated field; the manual `gross_salary` above is kept for reset.
     #[serde(default)]
     pub net_hourly_target: Option<f64>,
+    /// Optional user-supplied gross rate for one overtime hour, kept as raw
+    /// text. Empty or a value rounding to zero means "not set".
+    #[serde(default)]
+    pub overtime_gross_rate: String,
     /// Legacy overtime hours text. Migrated into `days` on load.
     pub overtime_hours: String,
     pub overtime_preset: OvertimeRatePreset,
@@ -275,6 +279,13 @@ impl MonthData {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+pub enum Language {
+    #[default]
+    English,
+    Russian,
+}
+
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 pub struct AppState {
     pub current_year: i32,
@@ -292,6 +303,10 @@ pub struct AppState {
     /// changing `precision`, calculations or any persisted monetary inputs.
     #[serde(default)]
     pub show_money_in_hundredths: bool,
+    /// Global interface language. Missing in older files, so English is the
+    /// default for existing installations as well as fresh ones.
+    #[serde(default)]
+    pub language: Language,
 }
 impl Default for AppState {
     fn default() -> Self {
@@ -306,6 +321,7 @@ impl Default for AppState {
             average_norms: BTreeMap::new(),
             precision: Precision::default(),
             show_money_in_hundredths: false,
+            language: Language::English,
         }
     }
 }
